@@ -1400,7 +1400,9 @@ void SyncBoxLight::write_precision_(bool force) {
     return;
   this->last_refresh_ = now;
   const auto &state = this->state_parent_->current_values;
-  const float br = state.get_brightness() * state.get_state();
+  // HDMI and UDP targets already include Video: brightness.
+  const float manual_gain = this->parent_->uses_video_brightness() ? 1.0f : state.get_brightness();
+  const float power_level = state.get_state();
   const float q = this->subframes_ ? 4.0f : 2.0f;
   float blend = 1.0f;
   if (this->fade_duration_us_ != 0) {
@@ -1412,11 +1414,11 @@ void SyncBoxLight::write_precision_(bool force) {
   }
   bool changed = false;
   for (size_t i = 0; i < this->vid_f_.size(); ++i) {
-    const float target = this->vid_f_[i];
-    const float level_before_brightness = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend
-                                                       : target;
-    this->rendered_[i] = level_before_brightness;
-    const float v = std::clamp(level_before_brightness * br, 0.0f, 255.0f);
+    // Blend brightness-scaled colors so a source switch starts at the old visible level.
+    const float target = this->vid_f_[i] * manual_gain;
+    const float mixed = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend : target;
+    this->rendered_[i] = mixed;
+    const float v = std::clamp(mixed * power_level, 0.0f, 255.0f);
     uint8_t level;
     if (this->dither_) {
       // Upstream matiserv quantizer: half-/quarter-level rounding, followed

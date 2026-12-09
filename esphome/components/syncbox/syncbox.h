@@ -258,6 +258,7 @@ class SyncBox : public Component {
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool manages_output() const;
+  bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
   const char *get_source() const;
   SyncBoxMode get_mode() const { return this->mode_; }
   void set_enable(bool on);
