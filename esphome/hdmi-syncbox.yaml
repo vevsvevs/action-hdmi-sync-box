@@ -5,7 +5,10 @@
 substitutions:
   name: hdmi-syncbox
   friendly_name: HDMI Sync Box
-  udp_smoothing_default_ms: "30"
+  hdmi_smoothing_default_ms: "0"
+  hdmi_interpolation_default_percent: "75"
+  udp_smoothing_default_ms: "0"
+  udp_interpolation_default_percent: "75"
 
 esphome:
   name: ${name}
@@ -85,6 +88,7 @@ syncbox:
   udp_port: 19446
   udp_timeout: 5s
   udp_smoothing: ${udp_smoothing_default_ms}ms
+  udp_interpolation: ${udp_interpolation_default_percent}
   source_transition: 250ms
   layout:
     left: 7
@@ -137,7 +141,7 @@ syncbox:
     grid_height: 16
     pixel_order: RGB
     depth: 2                # ile komorek siatki od krawedzi brac do sredniej (3 = 20% ekranu = "splaszczone" kolory)
-    smoothing: 0.2          # 0 = bez wygladzania, 0.9 = bardzo plynnie (przy interpolacji wystarczy malo)
+    smoothing: ${hdmi_smoothing_default_ms}ms
     inner_mix: 25%          # doswietlenie ze srodka obrazu (wartosc startowa; w HA suwak "Video: inner fill")
     saturation: 1.5
     brightness: 100%
@@ -152,7 +156,7 @@ syncbox:
     letterbox_detection: true
     signal_timeout: 3s
     log_frames: false
-    interpolation: true     # plynne przejscia ~60 Hz miedzy klatkami z wolnego zrodla
+    interpolation: ${hdmi_interpolation_default_percent}
   video_fps:
     name: "Video FPS"
     entity_category: diagnostic
@@ -426,34 +430,65 @@ number:
     on_value:
       - lambda: id(box).set_saturation(x);
   - platform: template
-    name: "Video: smoothing"
+    name: "HDMI: frame smoothing"
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 30
-    id: video_smoothing
+    id: hdmi_frame_smoothing_ms
     optimistic: true
     restore_value: true
-    initial_value: 0.2
-    min_value: 0.0
-    max_value: 0.95
-    step: 0.05
+    initial_value: ${hdmi_smoothing_default_ms}
+    min_value: 0
+    max_value: 500
+    step: 5
+    unit_of_measurement: "ms"
     on_value:
-      - lambda: id(box).set_smoothing(x);
+      - lambda: id(box).set_hdmi_smoothing(static_cast<uint32_t>(x));
   - platform: template
-    name: "UDP RAW: smoothing"
+    name: "HDMI: frame interpolation"
+    web_server:
+      sorting_group_id: grp_picture
+      sorting_weight: 35
+    id: hdmi_frame_interpolation_percent
+    optimistic: true
+    restore_value: true
+    initial_value: ${hdmi_interpolation_default_percent}
+    min_value: 0
+    max_value: 100
+    step: 5
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_hdmi_interpolation(static_cast<uint8_t>(x));
+  - platform: template
+    name: "UDP RAW: frame smoothing"
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 26
-    id: udp_smoothing_ms
+    id: udp_frame_smoothing_ms
     optimistic: true
     restore_value: true
     initial_value: ${udp_smoothing_default_ms}
     min_value: 0
-    max_value: 250
+    max_value: 500
     step: 5
     unit_of_measurement: "ms"
     on_value:
       - lambda: id(box).set_udp_smoothing(static_cast<uint32_t>(x));
+  - platform: template
+    name: "UDP RAW: frame interpolation"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 27
+    id: udp_frame_interpolation_percent
+    optimistic: true
+    restore_value: true
+    initial_value: ${udp_interpolation_default_percent}
+    min_value: 0
+    max_value: 100
+    step: 5
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_udp_interpolation(static_cast<uint8_t>(x));
   - platform: template
     name: "Video: sampling depth"
     web_server:
@@ -662,17 +697,6 @@ switch:
       - lambda: id(box).set_letterbox_detection(true);
     turn_off_action:
       - lambda: id(box).set_letterbox_detection(false);
-  - platform: template
-    name: "Video: frame interpolation"
-    web_server:
-      sorting_group_id: grp_picture
-      sorting_weight: 80
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
-    turn_on_action:
-      - lambda: id(box).set_interpolation(true);
-    turn_off_action:
-      - lambda: id(box).set_interpolation(false);
 
 script:
   - id: countdown

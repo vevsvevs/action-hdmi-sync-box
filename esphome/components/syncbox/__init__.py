@@ -143,6 +143,11 @@ LAYOUT_SCHEMA = cv.All(
     _validate_layout,
 )
 
+FRAME_SMOOTHING_SCHEMA = cv.All(
+    cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(milliseconds=500))
+)
+FRAME_INTERPOLATION_SCHEMA = cv.int_range(min=0, max=100)
+
 VIDEO_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_ENABLED, default=True): cv.boolean,
@@ -152,7 +157,7 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_GRID_HEIGHT, default=16): cv.int_range(min=1, max=64),
         cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
         cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
-        cv.Optional(CONF_SMOOTHING, default=0.5): cv.float_range(min=0.0, max=0.99),
+        cv.Optional(CONF_SMOOTHING, default="0ms"): FRAME_SMOOTHING_SCHEMA,
         cv.Optional(CONF_SATURATION, default=1.3): cv.float_range(min=0.0, max=3.0),
         cv.Optional(CONF_BRIGHTNESS, default=1.0): cv.percentage,
         cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
@@ -164,7 +169,7 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
         # przygaszanie przy ciemnym srodku: 0 = wylaczone, 100% = krawedz nie swieci jasniej niz obraz w glebi
         cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
-        cv.Optional(CONF_INTERPOLATION, default=True): cv.boolean,
+        cv.Optional(CONF_INTERPOLATION, default=75): FRAME_INTERPOLATION_SCHEMA,
         # kalibracja kolorow obrazu (do zmiany w locie przez set_video_levels / set_white_balance / set_video_gamma)
         cv.Optional(CONF_BLACK_LEVEL, default=0): cv.int_range(min=0, max=200),
         cv.Optional(CONF_WHITE_LEVEL, default=255): cv.int_range(min=50, max=255),
@@ -287,9 +292,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
             cv.Optional("udp_port", default=19446): cv.port,
             cv.Optional("udp_timeout", default="5s"): cv.positive_time_period_milliseconds,
-            cv.Optional("udp_smoothing", default="30ms"): cv.All(
-                cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=1))
-            ),
+            cv.Optional("udp_smoothing", default="0ms"): FRAME_SMOOTHING_SCHEMA,
+            cv.Optional("udp_interpolation", default=75): FRAME_INTERPOLATION_SCHEMA,
             cv.Optional("source_transition", default="250ms"): cv.All(
                 cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=5))
             ),
@@ -315,6 +319,7 @@ async def to_code(config):
     cg.add(var.set_udp_port(config["udp_port"]))
     cg.add(var.set_udp_timeout(config["udp_timeout"]))
     cg.add(var.set_udp_smoothing(config["udp_smoothing"]))
+    cg.add(var.set_udp_interpolation(config["udp_interpolation"]))
     cg.add(var.set_source_transition(config["source_transition"]))
 
     pin = await cg.gpio_pin_expression(config[CONF_ENABLE_PIN])
@@ -375,7 +380,7 @@ async def to_code(config):
         inv[chan] = pos
     cg.add(var.set_pixel_order(inv[0], inv[1], inv[2]))
     cg.add(var.set_depth(v[CONF_DEPTH]))
-    cg.add(var.set_smoothing(v[CONF_SMOOTHING]))
+    cg.add(var.set_hdmi_smoothing(v[CONF_SMOOTHING]))
     cg.add(var.set_saturation(v[CONF_SATURATION]))
     cg.add(var.set_video_brightness(v[CONF_BRIGHTNESS]))
     cg.add(var.set_letterbox_detection(v[CONF_LETTERBOX_DETECTION]))
@@ -383,7 +388,7 @@ async def to_code(config):
     cg.add(var.set_log_frames(v[CONF_LOG_FRAMES]))
     cg.add(var.set_inner_mix(v[CONF_INNER_MIX]))
     cg.add(var.set_inner_dim(v[CONF_INNER_DIM]))
-    cg.add(var.set_interpolation(v[CONF_INTERPOLATION]))
+    cg.add(var.set_hdmi_interpolation(v[CONF_INTERPOLATION]))
     cg.add(var.set_video_levels(v[CONF_BLACK_LEVEL], v[CONF_WHITE_LEVEL]))
     wb = v[CONF_WHITE_BALANCE]
     cg.add(var.set_white_balance(wb[CONF_RED], wb[CONF_GREEN], wb[CONF_BLUE]))

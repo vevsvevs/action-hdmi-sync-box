@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "frame_transition.h"
 #include "input_activity.h"
 
 #include "esphome/core/color.h"
@@ -137,7 +138,7 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_smoothing(float s) { this->smoothing_ = clamp(s, 0.0f, 0.99f); }
+  void set_hdmi_smoothing(uint32_t ms) { this->hdmi_smoothing_us_ = ms * 1000; }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -224,8 +225,7 @@ class SyncBox : public Component {
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
-  void set_interpolation(bool b) { this->interpolate_ = b; }
-  bool get_interpolation() const { return this->interpolate_; }
+  void set_hdmi_interpolation(uint8_t percent) { this->hdmi_interpolation_ = percent; }
   void set_side_offset(uint8_t side, uint8_t cells) {
     if (side < 4)
       this->side_offset_[side] = cells;
@@ -256,6 +256,7 @@ class SyncBox : public Component {
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
+  void set_udp_interpolation(uint8_t percent) { this->udp_interpolation_ = percent; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool manages_output() const;
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
@@ -275,7 +276,6 @@ class SyncBox : public Component {
   float get_led_fps() const { return this->led_fps_; }
   uint32_t get_frames_dropped() const { return this->frames_dropped_; }
   uint8_t get_depth() const { return this->depth_; }
-  float get_smoothing() const { return this->smoothing_; }
   float get_saturation() const { return this->saturation_; }
   float get_video_brightness() const { return this->video_brightness_; }
 
@@ -289,13 +289,11 @@ class SyncBox : public Component {
  protected:
   void build_sequence_();
   bool process_frame_();
-  void poll_raw_(uint32_t now);
+  bool poll_raw_(uint32_t now);
   bool update_source_();
-  void render_auxiliary_();
-  void render_hdmi_frame_();
+  void update_video_target_(bool source_changed, bool hdmi_frame, bool udp_frame);
+  void render_output_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
-  void interpolate_tick_(uint32_t now_us);
-  void push_colors_(const float *rgb);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   void log_sections_line_();
@@ -337,7 +335,8 @@ class SyncBox : public Component {
   uint8_t pix_order_[3]{0, 1, 2};
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
-  float smoothing_{0.5f};
+  uint32_t hdmi_smoothing_us_{0};
+  uint8_t hdmi_interpolation_{75};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -367,16 +366,6 @@ class SyncBox : public Component {
   }
   std::vector<float> mix_v_;  // jasnosc srodka do doswietlenia: narasta powoli, opada od razu
   std::vector<float> mix_d_;  // jasnosc srodka do przygaszania: narasta od razu, opada powoli
-  // interpolacja miedzy klatkami: tasma odswiezana ~60 Hz takze przy wolnym zrodle
-  bool interpolate_{true};
-  std::vector<float> interp_from_;
-  std::vector<float> interp_to_;
-  std::vector<float> interp_cur_;
-  uint32_t frame_interval_us_{100000};
-  uint32_t last_frame_us_{0};
-  uint32_t last_interp_push_us_{0};
-  bool interp_done_{true};
-
   uint8_t *rx_buf_{nullptr};
   uint8_t *frame_buf_{nullptr};
   volatile bool frame_ready_{false};
@@ -391,7 +380,8 @@ class SyncBox : public Component {
   Crop crop_{0, 0, 15, 15};
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
-  std::vector<float> smooth_;
+  std::vector<float> hdmi_levels_;
+  FrameCadence hdmi_cadence_{100000};
   std::vector<Color> seg_colors_;
 
   // stan
@@ -404,10 +394,13 @@ class SyncBox : public Component {
   uint16_t raw_port_{19446};
   uint32_t raw_timeout_ms_{5000};
   uint32_t raw_retry_ms_{0};
-  uint32_t udp_smoothing_us_{30000};
+  uint32_t udp_smoothing_us_{0};
+  uint8_t udp_interpolation_{75};
+  FrameCadence udp_cadence_{16667};
+  FrameTransition video_transition_;
   uint32_t source_transition_us_{250000};
-  uint32_t aux_last_us_{0}, aux_next_us_{0};
-  bool raw_open_attempted_{false}, aux_active_{false};
+  uint32_t next_output_us_{0};
+  bool raw_open_attempted_{false}, output_active_{false};
   bool signal_{false};
   HdmiActivity hdmi_activity_;
   // "sa ramki": liczone z licznika ramek i zegara petli glownej (bez znacznika czasu z watku SPI)
@@ -445,7 +438,6 @@ class SyncBox : public Component {
   uint32_t sat_log_ms_{0};
   // ostatni bufor tasmy czekajacy na wysylke do satelitow (wysylka idzie z petli, nie z transmit())
   std::vector<uint8_t> sat_rgb_;
-  bool sat_hold_{false};  // trwa zapis posredni tasmy: bez wysylki do satelitow
   uint32_t sat_us_sum_{0}, sat_us_max_{0}, sat_us_cnt_{0};  // czas obslugi jednego satelity (liczenie + UDP)
   bool sat_full_{false};              // jest satelita `full`: loop() robi kopie pola dla wysylki
   std::vector<uint8_t> full_snap_;    // kopia pola (grid_w x grid_h x 3) z chwili przetworzenia klatki
@@ -477,7 +469,6 @@ class SyncBoxLight : public light::AddressableLight {
   // Wpisuje kolory wideo do bufora (z korekcja i jasnoscia swiatla) i planuje wyslanie.
   void reset_precision();
   void begin_source_transition(uint32_t duration_us);
-  void refresh_source_transition();
   std::array<float, 3> normal_color() const {
     if (this->state_parent_ == nullptr)
       return {};
@@ -490,10 +481,7 @@ class SyncBoxLight : public light::AddressableLight {
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
   void push_video_f(const float *rgb, size_t n, bool repeat = true);
   void set_dithering(bool on) { this->dither_ = on; }
-  bool is_dithering() const { return this->dither_ && this->video_f_; }
   bool get_dithering() const { return this->dither_; }
-  // true = hub wysyla kazda klatke dwa razy w rownych odstepach (drugi zapis w polowie okresu): krok 1/4 poziomu
-  void set_subframes(bool two) { this->subframes_ = two; }
   // Ponowne wyslanie aktualnego bufora (okresowe odswiezanie tasmy).
   void refresh();
 
@@ -507,7 +495,6 @@ class SyncBoxLight : public light::AddressableLight {
   uint32_t last_refresh_{0};
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
-  bool subframes_{false};
   bool video_f_{false};            // bufor vid_f_ jest aktualny (tryb wideo)
   std::vector<float> vid_f_;       // kolory wideo przed zaokragleniem
   std::vector<float> rendered_;
