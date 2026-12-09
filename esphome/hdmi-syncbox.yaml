@@ -109,7 +109,6 @@ syncbox:
   average_color:
     name: "Average color"    # #RRGGBB, up to 2 updates/s for Home Assistant automations.
     entity_category: diagnostic
-    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 60
@@ -167,21 +166,24 @@ syncbox:
   video_fps:
     name: "HDMI FPS"
     entity_category: diagnostic
-    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 40
+  udp_fps:
+    name: "UDP RAW FPS"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 45
   led_fps:
     name: "Strip FPS"
     entity_category: diagnostic
-    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 50
   hdmi_signal:
     name: "HDMI signal"
     entity_category: diagnostic
-    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 10
@@ -679,37 +681,15 @@ number:
     step: 1
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
-  - platform: template
-    name: "Sleep timer"
-    entity_category: config
-    web_server:
-      sorting_group_id: grp_general
-      sorting_weight: 30
-    id: countdown_minutes
-    optimistic: true
-    initial_value: 0
-    min_value: 0
-    max_value: 240
-    step: 5
-    unit_of_measurement: "min"
-    set_action:
-      - script.stop: countdown
-      - if:
-          condition:
-            lambda: 'return x > 0;'
-          then:
-            - script.execute:
-                id: countdown
-                minutes: !lambda 'return (int) x;'
 
 switch:
   - platform: template
     name: "Section log"
     web_server:
-      sorting_group_id: grp_service
-      sorting_weight: 10
+      sorting_group_id: grp_status
+      sorting_weight: 80
     icon: mdi:text-box-search-outline
-    entity_category: config
+    entity_category: diagnostic
     optimistic: true
     restore_mode: ALWAYS_OFF
     turn_on_action:
@@ -728,18 +708,6 @@ switch:
       - lambda: id(box).set_letterbox_detection(true);
     turn_off_action:
       - lambda: id(box).set_letterbox_detection(false);
-
-script:
-  - id: countdown
-    mode: restart
-    parameters:
-      minutes: int      # Use the requested value; the published state updates after set_action.
-    then:
-      - delay: !lambda 'return (uint32_t) minutes * 60000;'
-      - light.turn_off: strip
-      - number.set:
-          id: countdown_minutes
-          value: 0
 
 # Physical button on P26.
 binary_sensor:
@@ -772,6 +740,7 @@ button:
   - platform: factory_reset
     id: do_factory_reset
     name: "Factory reset (incl. Wi-Fi)"
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_service
       sorting_weight: 30

@@ -1,0 +1,14 @@
+# Merge into Home Assistant's configuration.yaml, not hdmi-syncbox.yaml.
+# Use the actual entity IDs if the device or its entities were renamed.
+recorder:
+  exclude:
+    entities:
+      - sensor.hdmi_sync_box_hdmi_fps
+      - sensor.hdmi_sync_box_udp_raw_fps
+      - sensor.hdmi_sync_box_strip_fps
+      - sensor.hdmi_sync_box_average_color
+      - sensor.hdmi_sync_box_ambilight_source
+      - binary_sensor.hdmi_sync_box_hdmi_signal
+      - binary_sensor.hdmi_sync_box_physical_button
+      - switch.hdmi_sync_box_section_log
+      - button.hdmi_sync_box_factory_reset_incl_wi_fi

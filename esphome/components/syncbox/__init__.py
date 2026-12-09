@@ -56,6 +56,7 @@ CONF_INNER_MIX = "inner_mix"
 CONF_INNER_DIM = "inner_dim"
 CONF_INTERPOLATION = "interpolation"
 CONF_VIDEO_FPS = "video_fps"
+CONF_UDP_FPS = "udp_fps"
 CONF_LED_FPS = "led_fps"
 CONF_HDMI_SIGNAL = "hdmi_signal"
 CONF_RESET_TIME = "reset_time"
@@ -301,6 +302,10 @@ CONFIG_SCHEMA = cv.All(
                 unit_of_measurement="fps",
                 accuracy_decimals=1,
             ),
+            cv.Optional(CONF_UDP_FPS): sensor.sensor_schema(
+                unit_of_measurement="fps",
+                accuracy_decimals=0,
+            ),
             cv.Optional(CONF_LED_FPS): sensor.sensor_schema(
                 unit_of_measurement="fps",
                 accuracy_decimals=1,
@@ -406,6 +411,9 @@ async def to_code(config):
     if CONF_VIDEO_FPS in config:
         s = await sensor.new_sensor(config[CONF_VIDEO_FPS])
         cg.add(var.set_video_fps_sensor(s))
+    if CONF_UDP_FPS in config:
+        s = await sensor.new_sensor(config[CONF_UDP_FPS])
+        cg.add(var.set_udp_fps_sensor(s))
     if CONF_LED_FPS in config:
         s = await sensor.new_sensor(config[CONF_LED_FPS])
         cg.add(var.set_led_fps_sensor(s))

@@ -234,6 +234,7 @@ class SyncBox : public Component {
   void set_light(SyncBoxLight *l) { this->light_ = l; }
 #ifdef USE_SENSOR
   void set_video_fps_sensor(sensor::Sensor *s) { this->video_fps_sensor_ = s; }
+  void set_udp_fps_sensor(sensor::Sensor *s) { this->udp_fps_sensor_ = s; }
   void set_led_fps_sensor(sensor::Sensor *s) { this->led_fps_sensor_ = s; }
 #endif
 #ifdef USE_BINARY_SENSOR
@@ -415,7 +416,10 @@ class SyncBox : public Component {
   float led_fps_{0};
   SyncBoxLight *light_{nullptr};
 #ifdef USE_SENSOR
+  uint32_t udp_frames_total_{0};
+  uint32_t stats_udp_frames_in_{0};
   sensor::Sensor *video_fps_sensor_{nullptr};
+  sensor::Sensor *udp_fps_sensor_{nullptr};
   sensor::Sensor *led_fps_sensor_{nullptr};
 #endif
 #ifdef USE_BINARY_SENSOR

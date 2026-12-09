@@ -233,7 +233,13 @@ bool SyncBox::poll_raw_(uint32_t now) {
     const auto size = this->raw_socket_->read(this->raw_packet_.data(), this->raw_packet_.size());
     if (size < 0)
       break;
-    if (accept && static_cast<size_t>(size) == this->raw_rgb_.size()) {
+    if (static_cast<size_t>(size) != this->raw_rgb_.size())
+      continue;
+#ifdef USE_SENSOR
+    this->udp_frames_total_++;
+#endif
+    // The FPS sensor measures the received stream even in manual mode.
+    if (accept) {
       std::copy_n(this->raw_packet_.begin(), this->raw_rgb_.size(), this->raw_rgb_.begin());
       this->raw_activity_.packet(now);
       received = true;
@@ -471,7 +477,10 @@ void SyncBox::loop() {
       if (sensor != nullptr && (!sensor->has_state() || sensor->get_state() != rounded))
         sensor->publish_state(rounded);
     };
+    const float udp_fps = (this->udp_frames_total_ - this->stats_udp_frames_in_) / dt;
+    this->stats_udp_frames_in_ = this->udp_frames_total_;
     publish_fps(this->video_fps_sensor_, this->video_fps_);
+    publish_fps(this->udp_fps_sensor_, udp_fps);
     publish_fps(this->led_fps_sensor_, this->led_fps_);
 #endif
   }
