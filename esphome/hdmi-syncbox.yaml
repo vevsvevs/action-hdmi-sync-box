@@ -5,8 +5,8 @@
 substitutions:
   name: hdmi-syncbox
   friendly_name: HDMI Sync Box
-  hdmi_smoothing_default_ms: "0"
-  hdmi_interpolation_default_percent: "75"
+  hdmi_smoothing_default_percent: "20"
+  hdmi_interpolation_default_percent: "100"
   udp_smoothing_default_ms: "0"
   udp_interpolation_default_percent: "75"
 
@@ -30,9 +30,9 @@ external_components:
 
 logger:
   level: INFO
-  hardware_uart: UART1    # TX1 = P11 jak w fabrycznym firmware; P0 nalezy do tasmy
-  baud_rate: 0            # bez wyjscia szeregowego: przy 115200 kazda linia logu wstrzymuje petle (linia statystyk 16-22 ms,
-                          # dluzej niz klatka). Log idzie przez Wi-Fi. Do pracy z adapterem UART wpisz na ten czas 115200.
+  hardware_uart: UART1    # TX1 is P11. P0 drives the strip.
+  # Use network logs during normal use. Serial logging at 115200 can block the loop.
+  baud_rate: 0
 
 wifi:
   ssid: !secret wifi_ssid
@@ -63,27 +63,33 @@ web_server:
     - id: grp_control
       name: "Control"
       sorting_weight: 10
-    - id: grp_picture
-      name: "HDMI: Picture tuning"
+    - id: grp_general
+      name: "Settings - General"
       sorting_weight: 20
-    - id: grp_color
-      name: "HDMI: Color calibration"
+    - id: grp_picture
+      name: "Settings - HDMI Picture"
       sorting_weight: 30
-    - id: grp_mounting
-      name: "HDMI: Mounting calibration"
+    - id: grp_color
+      name: "Settings - HDMI Color"
       sorting_weight: 40
-    - id: grp_status
-      name: "Status"
+    - id: grp_mounting
+      name: "Settings - HDMI Mounting"
       sorting_weight: 50
-    - id: grp_service
-      name: "Service"
+    - id: grp_udp
+      name: "Settings - UDP RAW"
       sorting_weight: 60
+    - id: grp_service
+      name: "Settings - Service"
+      sorting_weight: 70
+    - id: grp_status
+      name: "Diagnostics"
+      sorting_weight: 80
 
 syncbox:
   id: box
   enable_pin:
     number: P24
-    inverted: true          # fizyczne LOW = tasma wlaczona
+    inverted: true          # Physical low enables the strip.
   color_order: BRG
   udp_port: 19446
   udp_timeout: 5s
@@ -94,14 +100,14 @@ syncbox:
     left: 7
     top: 14
     right: 7
-    bottom: 0               # 3-stronny montaz; dla 4-stronnego wpisz 14
-    # Patrzac od PRZODU TV: tasma zaczyna sie w prawym dolnym rogu, idzie w gore prawej krawedzi,
-    # przez gore w lewo i w dol lewej krawedzi (na rysunku od tylu to lewy dolny rog).
+    bottom: 0               # Three-sided layout. Set 14 for the optional bottom edge.
+    # Viewed from the front: start at bottom right, run up the right edge,
+    # across the top from right to left, then down the left edge.
     start_corner: bottom_right
     direction: counter_clockwise
-  refresh_interval: 1s      # ponowne wyslanie bufora, gdy nic sie nie zmienilo (0s = wylacz)
+  refresh_interval: 1s      # Resend an unchanged buffer. Set 0s to disable.
   average_color:
-    name: "Average color"    # #RRGGBB, max 2 razy na sekunde; do automatyzacji HA dla zwyklych zarowek
+    name: "Average color"    # #RRGGBB, up to 2 updates/s for Home Assistant automations.
     entity_category: diagnostic
     disabled_by_default: true
     web_server:
@@ -110,9 +116,10 @@ syncbox:
   # Replace [] with the receiver list. Send one UDP datagram with RGB bytes in pixel order.
   satellites: []
   satellites_switch:
-    name: "Satellites (UDP RAW)"
+    name: "UDP RAW: Satellites"
+    entity_category: config
     web_server:
-      sorting_group_id: grp_control
+      sorting_group_id: grp_udp
       sorting_weight: 20
   # satellites:
   #   - name: "Left lamp"
@@ -135,30 +142,30 @@ syncbox:
   video:
     enabled: true
     spi_mode: 0
-    # Factory ESP32: 16 × 16 RGB, no header.
+    # Factory ESP32: 16 x 16 RGB, no header.
     frame_size: 768
     grid_width: 16
     grid_height: 16
     pixel_order: RGB
-    depth: 2                # ile komorek siatki od krawedzi brac do sredniej (3 = 20% ekranu = "splaszczone" kolory)
-    smoothing: ${hdmi_smoothing_default_ms}ms
-    inner_mix: 25%          # doswietlenie ze srodka obrazu (wartosc startowa; w HA suwak "Video: inner fill")
+    depth: 2                # Number of grid cells sampled inward from the edge.
+    smoothing: ${hdmi_smoothing_default_percent}%
+    inner_mix: 25%          # Default amount of light borrowed from the center of the image.
     saturation: 1.5
     brightness: 100%
-    # kalibracja obrazu (wartosci startowe; w HA sa suwaki "Video: ..." i "Color: ...", ktore je nadpisuja)
-    black_level: 0          # wartosc z klatki uznawana za czern (podnies, gdy czern jest szara)
-    white_level: 255        # wartosc uznawana za biel (obniz, gdy biel jest przygaszona)
+    # Initial HDMI calibration. The Home Assistant controls can override these values.
+    black_level: 0          # Input level treated as black. Raise it when black looks gray.
+    white_level: 255        # Input level treated as white. Lower it when white looks dim.
     white_balance:
       red: 1.0
       green: 1.0
-      blue: 0.85            # niebieskawa biel -> mniej B
-    gamma_correct: 1.8      # 1.0 = liniowo, 1.6-2.2 = kontrast i zywsze kolory
+      blue: 0.85            # Lower blue gain when white looks bluish.
+    gamma_correct: 1.8      # 1.0 is linear. Higher values darken midtones.
     letterbox_detection: true
     signal_timeout: 3s
     log_frames: false
     interpolation: ${hdmi_interpolation_default_percent}
   video_fps:
-    name: "Video FPS"
+    name: "HDMI FPS"
     entity_category: diagnostic
     disabled_by_default: true
     web_server:
@@ -182,7 +189,7 @@ syncbox:
 light:
   - platform: syncbox
     id: strip
-    name: "Подсветка ТВ"
+    name: "TV Backlight"
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 10
@@ -267,7 +274,8 @@ light:
 text_sensor:
   - platform: template
     id: current_ambilight_source
-    name: "Источник Ambilight"
+    name: "Ambilight source"
+    entity_category: diagnostic
     icon: mdi:video-switch
     lambda: |-
       const char *source = id(box).get_source();
@@ -278,14 +286,13 @@ text_sensor:
     web_server:
       sorting_group_id: grp_status
 
-# ------------------------------------------------------------------ parametry wideo
-# Kalibracja kolorow: wyswietl na TV biala plansze; suwakami balansu R/G/B doprowadz tasme do bieli.
-# Potem plansza czarna -> "poziom czerni" tak, zeby tasma zgasla; szara/kolorowa -> gamma i nasycenie.
-# Suwaki dzialaja przez on_value: wartosc zapamietana we flashu jest stosowana takze po restarcie (przy set_action
-# komponent startowal z wartosciami z sekcji `video:`, a suwak w HA pokazywal co innego).
+# HDMI calibration: use a white test screen for RGB gain, a black screen for
+# black level, and gray or colored screens for gamma and saturation.
+# Apply restored settings through on_value so the controls and device agree after reboot.
 number:
   - platform: template
-    name: "Video: inner fill"
+    name: "HDMI: Inner fill"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 50
@@ -301,7 +308,8 @@ number:
     on_value:
       - lambda: id(box).set_inner_mix(x / 100.0f);
   - platform: template
-    name: "Video: dim on dark center"
+    name: "HDMI: Dim on dark center"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 60
@@ -315,9 +323,10 @@ number:
     step: 5
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_inner_dim(x / 100.0f);   # 0 = wylaczone, 100 = tasma nie jasniejsza niz obraz w glebi
+      - lambda: id(box).set_inner_dim(x / 100.0f);   # 0 disables dimming. At 100%, edge brightness is limited by the center.
   - platform: template
-    name: "Color: white balance R"
+    name: "HDMI: Color white balance R"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 10
@@ -331,7 +340,8 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(0, x);
   - platform: template
-    name: "Color: white balance G"
+    name: "HDMI: Color white balance G"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 20
@@ -345,7 +355,8 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(1, x);
   - platform: template
-    name: "Color: white balance B"
+    name: "HDMI: Color white balance B"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 30
@@ -359,7 +370,8 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(2, x);
   - platform: template
-    name: "Color: gamma"
+    name: "HDMI: Color gamma"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 40
@@ -373,7 +385,8 @@ number:
     on_value:
       - lambda: id(box).set_video_gamma(x);
   - platform: template
-    name: "Color: black level"
+    name: "HDMI: Color black level"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 60
@@ -387,7 +400,8 @@ number:
     on_value:
       - lambda: id(box).set_video_black(x);
   - platform: template
-    name: "Color: white level"
+    name: "HDMI: Color white level"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 70
@@ -401,9 +415,10 @@ number:
     on_value:
       - lambda: id(box).set_video_white(x);
   - platform: template
-    name: "Video: brightness"
+    name: "Ambilight: Brightness"
+    entity_category: config
     web_server:
-      sorting_group_id: grp_control
+      sorting_group_id: grp_general
       sorting_weight: 25
     id: video_brightness
     optimistic: true
@@ -416,7 +431,8 @@ number:
     on_value:
       - lambda: id(box).set_video_brightness(x / 100.0f);
   - platform: template
-    name: "Video: saturation"
+    name: "HDMI: Saturation"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 20
@@ -430,22 +446,24 @@ number:
     on_value:
       - lambda: id(box).set_saturation(x);
   - platform: template
-    name: "HDMI: frame smoothing"
+    name: "HDMI: Frame smoothing strength"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 30
-    id: hdmi_frame_smoothing_ms
+    id: hdmi_frame_smoothing_percent
     optimistic: true
     restore_value: true
-    initial_value: ${hdmi_smoothing_default_ms}
+    initial_value: ${hdmi_smoothing_default_percent}
     min_value: 0
-    max_value: 500
+    max_value: 95
     step: 5
-    unit_of_measurement: "ms"
+    unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_hdmi_smoothing(static_cast<uint32_t>(x));
+      - lambda: id(box).set_hdmi_smoothing(x / 100.0f);
   - platform: template
-    name: "HDMI: frame interpolation"
+    name: "HDMI: Frame interpolation span"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 35
@@ -461,8 +479,9 @@ number:
       - lambda: id(box).set_hdmi_interpolation(static_cast<uint8_t>(x));
   - platform: template
     name: "UDP RAW: frame smoothing"
+    entity_category: config
     web_server:
-      sorting_group_id: grp_control
+      sorting_group_id: grp_udp
       sorting_weight: 26
     id: udp_frame_smoothing_ms
     optimistic: true
@@ -476,8 +495,9 @@ number:
       - lambda: id(box).set_udp_smoothing(static_cast<uint32_t>(x));
   - platform: template
     name: "UDP RAW: frame interpolation"
+    entity_category: config
     web_server:
-      sorting_group_id: grp_control
+      sorting_group_id: grp_udp
       sorting_weight: 27
     id: udp_frame_interpolation_percent
     optimistic: true
@@ -490,7 +510,8 @@ number:
     on_value:
       - lambda: id(box).set_udp_interpolation(static_cast<uint8_t>(x));
   - platform: template
-    name: "Video: sampling depth"
+    name: "HDMI: Sampling depth"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 40
@@ -503,10 +524,10 @@ number:
     step: 1
     on_value:
       - lambda: id(box).set_depth((uint8_t) x);
-  # Domieszki kolorow tasmy (komponent v17.4): ile swiatla jednego kanalu dodac za inny kolor z obrazu. Biel i szarosci
-  # sie nie zmieniaja. Np. "G do niebieskiego" rozjasnia i odbarwia niebieski z tasmy, "R do zielonego" ociepla zielen i zolty.
+  # Cross-channel mixing changes saturated colors while keeping neutral grays.
   - platform: template
-    name: "Color: mix G into red"
+    name: "HDMI: Color mix G into red"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 120
@@ -521,7 +542,8 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
   - platform: template
-    name: "Color: mix B into red"
+    name: "HDMI: Color mix B into red"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 130
@@ -536,7 +558,8 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
   - platform: template
-    name: "Color: mix R into green"
+    name: "HDMI: Color mix R into green"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 100
@@ -551,7 +574,8 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
   - platform: template
-    name: "Color: mix B into green"
+    name: "HDMI: Color mix B into green"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 110
@@ -566,7 +590,8 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
   - platform: template
-    name: "Color: mix R into blue"
+    name: "HDMI: Color mix R into blue"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 90
@@ -581,7 +606,8 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
   - platform: template
-    name: "Color: mix G into blue"
+    name: "HDMI: Color mix G into blue"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 80
@@ -595,10 +621,10 @@ number:
     unit_of_measurement: "%"
     on_value:
       - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
-  # Mnoznik gammy samego niebieskiego (1.0 = jak "Color: gamma"). Wiekszy = niebieski narasta wolniej: ciemne i srednie
-  # poziomy slabsze, pelny niebieski bez zmian.
+  # This is a multiplier for the global HDMI gamma on the blue channel.
   - platform: template
-    name: "Color: blue gamma"
+    name: "HDMI: Color blue gamma"
+    entity_category: config
     web_server:
       sorting_group_id: grp_color
       sorting_weight: 50
@@ -612,7 +638,8 @@ number:
     on_value:
       - lambda: id(box).set_gamma_channel(2, x);
   - platform: template
-    name: "Mounting: left side offset"
+    name: "HDMI: Mounting left side offset"
+    entity_category: config
     web_server:
       sorting_group_id: grp_mounting
       sorting_weight: 10
@@ -625,7 +652,8 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_LEFT, (uint8_t) x);
   - platform: template
-    name: "Mounting: top side offset"
+    name: "HDMI: Mounting top side offset"
+    entity_category: config
     web_server:
       sorting_group_id: grp_mounting
       sorting_weight: 20
@@ -638,7 +666,8 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_TOP, (uint8_t) x);
   - platform: template
-    name: "Mounting: right side offset"
+    name: "HDMI: Mounting right side offset"
+    entity_category: config
     web_server:
       sorting_group_id: grp_mounting
       sorting_weight: 30
@@ -652,8 +681,9 @@ number:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
   - platform: template
     name: "Sleep timer"
+    entity_category: config
     web_server:
-      sorting_group_id: grp_control
+      sorting_group_id: grp_general
       sorting_weight: 30
     id: countdown_minutes
     optimistic: true
@@ -674,12 +704,12 @@ number:
 
 switch:
   - platform: template
-    name: "Diagnostics: section log"
+    name: "Section log"
     web_server:
       sorting_group_id: grp_service
       sorting_weight: 10
     icon: mdi:text-box-search-outline
-    entity_category: diagnostic
+    entity_category: config
     optimistic: true
     restore_mode: ALWAYS_OFF
     turn_on_action:
@@ -687,7 +717,8 @@ switch:
     turn_off_action:
       - lambda: id(box).set_log_sections(false);
   - platform: template
-    name: "Video: letterbox detection"
+    name: "HDMI: Letterbox detection"
+    entity_category: config
     web_server:
       sorting_group_id: grp_picture
       sorting_weight: 70
@@ -702,7 +733,7 @@ script:
   - id: countdown
     mode: restart
     parameters:
-      minutes: int      # wartosc przekazana z suwaka (jego stan zmienia sie dopiero po wykonaniu set_action)
+      minutes: int      # Use the requested value; the published state updates after set_action.
     then:
       - delay: !lambda 'return (uint32_t) minutes * 60000;'
       - light.turn_off: strip
@@ -710,11 +741,12 @@ script:
           id: countdown_minutes
           value: 0
 
-# ------------------------------------------------------------------ przycisk na obudowie (P26)
+# Physical button on P26.
 binary_sensor:
   - platform: gpio
     id: user_button
-    name: "Button"
+    name: "Physical button"
+    entity_category: diagnostic
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 70
@@ -733,7 +765,7 @@ binary_sensor:
       - timing:
           - ON for at least 3s
         then:
-          - logger.log: "Przycisk 3 s: reset ustawien"
+          - logger.log: "Button held for 3 seconds: factory reset"
           - button.press: do_factory_reset
 
 button:

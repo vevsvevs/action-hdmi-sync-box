@@ -138,7 +138,7 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_hdmi_smoothing(uint32_t ms) { this->hdmi_smoothing_us_ = ms * 1000; }
+  void set_hdmi_smoothing(float fraction) { this->hdmi_smoothing_ = clamp(fraction, 0.0f, 0.95f); }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -291,7 +291,9 @@ class SyncBox : public Component {
   bool process_frame_();
   bool poll_raw_(uint32_t now);
   bool update_source_();
-  void update_video_target_(bool source_changed, bool hdmi_frame, bool udp_frame);
+  void update_udp_target_(bool source_changed, bool received);
+  void render_hdmi_frame_(bool source_changed);
+  void interpolate_hdmi_(uint32_t now_us);
   void render_output_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -335,8 +337,8 @@ class SyncBox : public Component {
   uint8_t pix_order_[3]{0, 1, 2};
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
-  uint32_t hdmi_smoothing_us_{0};
-  uint8_t hdmi_interpolation_{75};
+  float hdmi_smoothing_{0.2f};
+  uint8_t hdmi_interpolation_{100};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -381,7 +383,9 @@ class SyncBox : public Component {
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
   std::vector<float> hdmi_levels_;
-  FrameCadence hdmi_cadence_{100000};
+  std::vector<float> hdmi_from_, hdmi_to_, hdmi_current_;
+  uint32_t hdmi_frame_interval_us_{100000};
+  uint32_t last_hdmi_frame_us_{0}, last_hdmi_write_us_{0}, hdmi_transition_us_{0};
   std::vector<Color> seg_colors_;
 
   // stan
@@ -397,7 +401,7 @@ class SyncBox : public Component {
   uint32_t udp_smoothing_us_{0};
   uint8_t udp_interpolation_{75};
   FrameCadence udp_cadence_{16667};
-  FrameTransition video_transition_;
+  FrameTransition udp_transition_;
   uint32_t source_transition_us_{250000};
   uint32_t next_output_us_{0};
   bool raw_open_attempted_{false}, output_active_{false};
@@ -438,6 +442,7 @@ class SyncBox : public Component {
   uint32_t sat_log_ms_{0};
   // ostatni bufor tasmy czekajacy na wysylke do satelitow (wysylka idzie z petli, nie z transmit())
   std::vector<uint8_t> sat_rgb_;
+  bool sat_hold_{false};
   uint32_t sat_us_sum_{0}, sat_us_max_{0}, sat_us_cnt_{0};  // czas obslugi jednego satelity (liczenie + UDP)
   bool sat_full_{false};              // jest satelita `full`: loop() robi kopie pola dla wysylki
   std::vector<uint8_t> full_snap_;    // kopia pola (grid_w x grid_h x 3) z chwili przetworzenia klatki
@@ -469,6 +474,7 @@ class SyncBoxLight : public light::AddressableLight {
   // Wpisuje kolory wideo do bufora (z korekcja i jasnoscia swiatla) i planuje wyslanie.
   void reset_precision();
   void begin_source_transition(uint32_t duration_us);
+  void refresh_source_transition();
   std::array<float, 3> normal_color() const {
     if (this->state_parent_ == nullptr)
       return {};
@@ -480,6 +486,7 @@ class SyncBoxLight : public light::AddressableLight {
   // przelaczanie sasiednich poziomow w kolejnych zapisach tasmy (dithering w czasie), dzieki czemu ciemne
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
   void push_video_f(const float *rgb, size_t n, bool repeat = true);
+  void set_subframes(bool enabled) { this->subframes_ = enabled; }
   void set_dithering(bool on) { this->dither_ = on; }
   bool get_dithering() const { return this->dither_; }
   // Ponowne wyslanie aktualnego bufora (okresowe odswiezanie tasmy).
@@ -495,6 +502,7 @@ class SyncBoxLight : public light::AddressableLight {
   uint32_t last_refresh_{0};
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
+  bool subframes_{false};
   bool video_f_{false};            // bufor vid_f_ jest aktualny (tryb wideo)
   std::vector<float> vid_f_;       // kolory wideo przed zaokragleniem
   std::vector<float> rendered_;

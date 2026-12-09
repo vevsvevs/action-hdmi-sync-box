@@ -80,7 +80,10 @@ void SyncBox::setup() {
   this->raw_packet_.resize(channels + 1);
   this->aux_levels_.resize(channels);
   this->hdmi_levels_.resize(channels);
-  this->video_transition_.setup(channels);
+  this->hdmi_from_.resize(channels);
+  this->hdmi_to_.resize(channels);
+  this->hdmi_current_.resize(channels);
+  this->udp_transition_.setup(channels);
   this->seg_colors_.assign(this->seq_.size(), Color::BLACK);
   this->mix_v_.assign(this->seq_.size(), 0.0f);
   this->mix_d_.assign(this->seq_.size(), 0.0f);
@@ -140,8 +143,8 @@ void SyncBox::dump_config() {
                 this->order_[0], this->order_[1], this->order_[2], (unsigned) this->reset_us_,
                 YESNO(this->video_enabled_), this->spi_mode_, this->frame_size_, this->grid_w_, this->grid_h_,
                 this->depth_, this->saturation_, this->video_brightness_, YESNO(this->letterbox_));
-  ESP_LOGCONFIG(TAG, "  HDMI smoothing %u ms, interpolation %u%%; UDP smoothing %u ms, interpolation %u%%",
-                (unsigned) (this->hdmi_smoothing_us_ / 1000), this->hdmi_interpolation_,
+  ESP_LOGCONFIG(TAG, "  HDMI smoothing %.0f%%, interpolation %u%%; UDP smoothing %u ms, interpolation %u%%",
+                this->hdmi_smoothing_ * 100.0f, this->hdmi_interpolation_,
                 (unsigned) (this->udp_smoothing_us_ / 1000), this->udp_interpolation_);
   LOG_PIN("  Enable pin: ", this->enable_pin_);
   ESP_LOGCONFIG(TAG,
@@ -180,6 +183,7 @@ void SyncBox::set_mode(SyncBoxMode mode) {
   if (mode == this->mode_)
     return;
   this->mode_ = mode;
+  this->cancel_timeout("dith2");
   this->raw_activity_.reset();
 }
 
@@ -246,38 +250,31 @@ bool SyncBox::update_source_() {
     return false;
 
   this->source_ = next;
+  this->cancel_timeout("dith2");
+  this->hdmi_transition_us_ = 0;
   this->output_active_ = false;
   if (this->manages_output() && this->light_->is_on())
     this->light_->begin_source_transition(this->source_transition_us_);
   return true;
 }
 
-void SyncBox::update_video_target_(bool source_changed, bool hdmi_frame, bool udp_frame) {
-  if (this->source_ == AmbilightSource::MANUAL)
+void SyncBox::update_udp_target_(bool source_changed, bool received) {
+  if (this->source_ != AmbilightSource::UDP)
     return;
 
-  const bool hdmi = this->source_ == AmbilightSource::HDMI;
-  const auto &cadence = hdmi ? this->hdmi_cadence_ : this->udp_cadence_;
   const uint32_t now = micros();
-  // Some senders pause on a still picture. Finish smoothing toward the last RGB
-  // even when a new packet hasn't arrived at the expected time.
-  if (!source_changed && !(hdmi ? hdmi_frame : udp_frame) &&
-      !this->video_transition_.needs_held_sample(now, cadence.period_us()))
+  // Finish smoothing toward the last RGB if the sender pauses on a still picture.
+  if (!source_changed && !received && !this->udp_transition_.needs_held_sample(now, this->udp_cadence_.period_us()))
     return;
+  for (size_t i = 0; i < this->aux_levels_.size(); ++i)
+    this->aux_levels_[i] = this->raw_rgb_[i] * this->video_brightness_;
 
-  if (!hdmi) {
-    for (size_t i = 0; i < this->aux_levels_.size(); ++i)
-      this->aux_levels_[i] = this->raw_rgb_[i] * this->video_brightness_;
-  }
-  const auto &levels = hdmi ? this->hdmi_levels_ : this->aux_levels_;
   if (source_changed) {
-    // The light output already crossfades the change of source.
-    this->video_transition_.reset(levels.data(), now);
+    this->udp_transition_.reset(this->aux_levels_.data(), now);
     return;
   }
-  const uint32_t smoothing = hdmi ? this->hdmi_smoothing_us_ : this->udp_smoothing_us_;
-  const uint8_t interpolation = hdmi ? this->hdmi_interpolation_ : this->udp_interpolation_;
-  this->video_transition_.retarget(levels.data(), now, smoothing, cadence.transition_us(interpolation));
+  this->udp_transition_.retarget(this->aux_levels_.data(), now, this->udp_smoothing_us_,
+                                  this->udp_cadence_.transition_us(this->udp_interpolation_));
 }
 
 void SyncBox::render_output_() {
@@ -294,15 +291,17 @@ void SyncBox::render_output_() {
   if (static_cast<int32_t>(now - this->next_output_us_) < 0)
     return;
 
-  const bool video = this->source_ != AmbilightSource::MANUAL;
-  const uint8_t interpolation = this->source_ == AmbilightSource::HDMI ? this->hdmi_interpolation_
-                                                                     : this->udp_interpolation_;
+  const bool udp = this->source_ == AmbilightSource::UDP;
+  const bool interpolate = udp && this->udp_interpolation_ != 0;
   // A 60 Hz input still gets an intermediate slot at this output cadence.
-  const uint32_t period = this->light_->get_dithering() || (video && interpolation != 0) ? 8333U : 16667U;
+  const bool dither = this->light_->get_dithering();
+  const uint32_t period = dither || interpolate ? 8333U : 16667U;
   this->next_output_us_ += ((now - this->next_output_us_) / period + 1) * period;
 
-  if (video) {
-    const float *levels = this->video_transition_.render(now, interpolation != 0);
+  this->light_->set_subframes(dither);
+
+  if (udp) {
+    const float *levels = this->udp_transition_.render(now, interpolate);
     this->light_->push_video_f(levels, this->seq_.size(), false);
     return;
   }
@@ -394,7 +393,7 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
   if (!light_on) {
     this->sat_rgb_.clear();
     this->send_satellites_(rgb, num_leds, false, true);  // czern od razu
-  } else if (!this->satellites_.empty()) {
+  } else if (!this->satellites_.empty() && !this->sat_hold_) {
     // Cache the colors for UDP transmission at each receiver's own cadence.
     this->sat_rgb_.assign(rgb, rgb + num_leds * 3);
   }
@@ -407,8 +406,8 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
 void SyncBox::loop() {
   const uint32_t now = millis();
   const bool received_udp_frame = this->poll_raw_(now);
-  bool received_hdmi_frame = false;
 #ifdef SYNCBOX_VIDEO
+  bool received_hdmi_frame = false;
   const bool consumed_hdmi_frame = this->frame_ready_;
   if (consumed_hdmi_frame) {
     received_hdmi_frame = this->process_frame_();
@@ -431,14 +430,26 @@ void SyncBox::loop() {
   if (this->signal_sensor_ != nullptr && (signal_changed || !this->signal_sensor_->has_state()))
     this->signal_sensor_->publish_state(sig);
 #endif
+#endif
+  const bool source_changed = this->update_source_();
+#ifdef SYNCBOX_VIDEO
+  if (this->video_active_()) {
+    if (source_changed || received_hdmi_frame)
+      this->render_hdmi_frame_(source_changed);
+    else if (this->hdmi_transition_us_ != 0)
+      this->interpolate_hdmi_(micros());
+    else
+      this->light_->refresh_source_transition();
+  }
   if (received_hdmi_frame)
     this->log_stats_();
   if (consumed_hdmi_frame)
     this->frame_ready_ = false;
 #endif
-  const bool source_changed = this->update_source_();
-  this->update_video_target_(source_changed, received_hdmi_frame, received_udp_frame);
-  this->render_output_();
+  if (this->source_ != AmbilightSource::HDMI) {
+    this->update_udp_target_(source_changed, received_udp_frame);
+    this->render_output_();
+  }
 
   // Okresowe odswiezanie: jesli przez refresh_interval nic nie poszlo do tasmy, wyslij bufor ponownie
   // (uklady SM16703 po zaklóceniu albo po wlaczeniu zasilania moga trzymac smieci / biel).
@@ -1014,7 +1025,6 @@ void SyncBox::cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb,
 bool SyncBox::process_frame_() {
   if ((size_t) this->grid_w_ * this->grid_h_ * 3 > this->frame_size_)
     return false;
-  this->hdmi_cadence_.observe(micros());
   const int W = this->grid_w_;
   const uint8_t *f = this->frame_buf_;
   const int H = this->grid_h_;
@@ -1046,10 +1056,11 @@ bool SyncBox::process_frame_() {
   if (this->lut_dirty_)
     this->rebuild_lut_();
   const float sat = this->saturation_, vb = this->video_brightness_;
+  const float alpha = 1.0f - this->hdmi_smoothing_;
   const size_t n = this->seq_.size();
   const float mix = this->inner_mix_, dim = this->inner_dim_;
   const bool mix_on = (mix > 0.0f || dim > 0.0f) && this->mix_v_.size() >= n && this->mix_d_.size() >= n;
-  const float mix_att = std::min(1.0f, (float) this->hdmi_cadence_.period_us() / MIX_TAU_US);
+  const float mix_att = std::min(1.0f, (float) this->hdmi_frame_interval_us_ / MIX_TAU_US);
   for (size_t s = 0; s < n; s++) {
     uint8_t xa, xb, ya, yb;
     this->cell_range_(this->seq_[s].side, this->seq_[s].index, xa, xb, ya, yb);
@@ -1139,13 +1150,85 @@ bool SyncBox::process_frame_() {
         }
       }
     }
-    this->hdmi_levels_[s * 3] = fr * vb;
-    this->hdmi_levels_[s * 3 + 1] = fg * vb;
-    this->hdmi_levels_[s * 3 + 2] = fb * vb;
-    this->seg_colors_[s] = Color((uint8_t) (fr * vb + 0.5f), (uint8_t) (fg * vb + 0.5f),
-                                 (uint8_t) (fb * vb + 0.5f));
+    float *smooth = &this->hdmi_levels_[s * 3];
+    smooth[0] += (fr * vb - smooth[0]) * alpha;
+    smooth[1] += (fg * vb - smooth[1]) * alpha;
+    smooth[2] += (fb * vb - smooth[2]) * alpha;
+    this->seg_colors_[s] = Color((uint8_t) (smooth[0] + 0.5f), (uint8_t) (smooth[1] + 0.5f),
+                                 (uint8_t) (smooth[2] + 0.5f));
   }
+
+  const uint32_t now_us = micros();
+  if (this->last_hdmi_frame_us_ != 0) {
+    const uint32_t elapsed = now_us - this->last_hdmi_frame_us_;
+    if (elapsed > 2000U && elapsed < 2000000U)
+      this->hdmi_frame_interval_us_ = (3 * this->hdmi_frame_interval_us_ + elapsed) / 4;
+  }
+  this->last_hdmi_frame_us_ = now_us;
   return true;
+}
+
+void SyncBox::render_hdmi_frame_(bool source_changed) {
+  const size_t count = this->seq_.size();
+  // Keep the upstream HDMI cadence and bypass interpolation for fast capture.
+  if (this->hdmi_interpolation_ == 0 || this->hdmi_frame_interval_us_ < 25000U) {
+    this->hdmi_transition_us_ = 0;
+    this->hdmi_to_ = this->hdmi_levels_;
+    const bool twice = this->light_->get_dithering() && this->hdmi_frame_interval_us_ >= 8000U;
+    this->light_->set_subframes(twice);
+    this->light_->push_video_f(this->hdmi_levels_.data(), count);
+    if (twice) {
+      // Upstream spaces the two dither writes about half a frame apart.
+      const uint32_t half_us = this->hdmi_frame_interval_us_ / 2;
+      const uint32_t elapsed = micros() - this->last_hdmi_frame_us_;
+      const uint32_t delay_ms = elapsed + 1000 < half_us ? (half_us - elapsed + 500) / 1000 : 1;
+      this->set_timeout("dith2", delay_ms, [this]() {
+        const uint32_t since = micros() - this->last_hdmi_frame_us_;
+        if (this->video_active_() && since < this->hdmi_frame_interval_us_ * 5 / 8) {
+#ifdef SYNCBOX_SATELLITES
+          this->sat_hold_ = true;
+#endif
+          this->light_->refresh();
+#ifdef SYNCBOX_SATELLITES
+          this->sat_hold_ = false;
+#endif
+        }
+      });
+      App.wake_loop_threadsafe();
+    }
+    return;
+  }
+
+  this->cancel_timeout("dith2");
+  this->hdmi_from_ = this->hdmi_transition_us_ == 0 ? this->hdmi_to_ : this->hdmi_current_;
+  for (size_t i = 0; i < count; ++i) {
+    this->hdmi_to_[i * 3] = this->seg_colors_[i].r;
+    this->hdmi_to_[i * 3 + 1] = this->seg_colors_[i].g;
+    this->hdmi_to_[i * 3 + 2] = this->seg_colors_[i].b;
+  }
+  if (source_changed)
+    this->hdmi_from_ = this->hdmi_to_;  // The light output handles the source crossfade.
+  this->hdmi_transition_us_ = this->hdmi_frame_interval_us_ * this->hdmi_interpolation_ / 100;
+  this->last_hdmi_write_us_ = 0;
+  this->light_->set_subframes(false);
+  this->interpolate_hdmi_(micros());
+}
+
+void SyncBox::interpolate_hdmi_(uint32_t now_us) {
+  if (this->last_hdmi_write_us_ != 0 && now_us - this->last_hdmi_write_us_ < 16000U)
+    return;
+
+  const uint32_t elapsed = now_us - this->last_hdmi_frame_us_;
+  if (elapsed >= this->hdmi_transition_us_ || this->hdmi_interpolation_ == 0) {
+    this->hdmi_transition_us_ = 0;
+    this->light_->push_video_f(this->hdmi_to_.data(), this->seq_.size());
+  } else {
+    const float progress = static_cast<float>(elapsed) / this->hdmi_transition_us_;
+    for (size_t i = 0; i < this->hdmi_current_.size(); ++i)
+      this->hdmi_current_[i] = this->hdmi_from_[i] + (this->hdmi_to_[i] - this->hdmi_from_[i]) * progress;
+    this->light_->push_video_f(this->hdmi_current_.data(), this->seq_.size());
+  }
+  this->last_hdmi_write_us_ = now_us;
 }
 
 // Raz na sekunde, PO wyslaniu klatki na tasme (wydruk na UART trwa i opoznialby te klatke).
@@ -1320,6 +1403,7 @@ void SyncBoxLight::write_precision_(bool force) {
   // HDMI and UDP targets already include Video: brightness.
   const float manual_gain = this->parent_->uses_video_brightness() ? 1.0f : state.get_brightness();
   const float power_level = state.get_state();
+  const float quantization = this->subframes_ ? 4.0f : 2.0f;
   float blend = 1.0f;
   if (this->fade_duration_us_ != 0) {
     const uint32_t elapsed = now - this->fade_start_us_;
@@ -1337,8 +1421,7 @@ void SyncBoxLight::write_precision_(bool force) {
     const float v = std::clamp(mixed * power_level, 0.0f, 255.0f);
     uint8_t level;
     if (this->dither_) {
-      // Quarter-level rounding and error carry at the 120 Hz output cadence.
-      const float acc = floorf(v * 4.0f + 0.5f) / 4.0f + this->dith_err_[i];
+      const float acc = floorf(v * quantization + 0.5f) / quantization + this->dith_err_[i];
       const int output = std::clamp(static_cast<int>(floorf(acc + 0.5f)), 0, 255);
       this->dith_err_[i] = acc - output;
       level = static_cast<uint8_t>(output);
@@ -1377,6 +1460,11 @@ void SyncBoxLight::begin_source_transition(uint32_t duration_us) {
   std::copy(this->rendered_.begin(), this->rendered_.end(), this->fade_from_.begin());
   this->fade_start_us_ = micros();
   this->fade_duration_us_ = duration_us;
+}
+
+void SyncBoxLight::refresh_source_transition() {
+  if (this->fade_duration_us_ != 0 && micros() - this->last_refresh_ >= 16000U)
+    this->write_precision_(false);
 }
 
 void SyncBoxLight::refresh() {

@@ -157,7 +157,7 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_GRID_HEIGHT, default=16): cv.int_range(min=1, max=64),
         cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
         cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
-        cv.Optional(CONF_SMOOTHING, default="0ms"): FRAME_SMOOTHING_SCHEMA,
+        cv.Optional(CONF_SMOOTHING, default="20%"): cv.All(cv.percentage, cv.Range(max=0.95)),
         cv.Optional(CONF_SATURATION, default=1.3): cv.float_range(min=0.0, max=3.0),
         cv.Optional(CONF_BRIGHTNESS, default=1.0): cv.percentage,
         cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
@@ -169,7 +169,7 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
         # przygaszanie przy ciemnym srodku: 0 = wylaczone, 100% = krawedz nie swieci jasniej niz obraz w glebi
         cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
-        cv.Optional(CONF_INTERPOLATION, default=75): FRAME_INTERPOLATION_SCHEMA,
+        cv.Optional(CONF_INTERPOLATION, default=100): FRAME_INTERPOLATION_SCHEMA,
         # kalibracja kolorow obrazu (do zmiany w locie przez set_video_levels / set_white_balance / set_video_gamma)
         cv.Optional(CONF_BLACK_LEVEL, default=0): cv.int_range(min=0, max=200),
         cv.Optional(CONF_WHITE_LEVEL, default=255): cv.int_range(min=50, max=255),
@@ -276,7 +276,7 @@ CONFIG_SCHEMA = cv.All(
                 CONF_REFRESH_INTERVAL, default="1s"
             ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_SATELLITES, default=[]): cv.ensure_list(SATELLITE_SCHEMA),
-            cv.Optional(CONF_SATELLITES_SWITCH, default={"name": "Satellites (UDP RAW)"}): (
+            cv.Optional(CONF_SATELLITES_SWITCH, default={"name": "UDP RAW: Satellites", "entity_category": "config"}): (
                 switch.switch_schema(SyncBoxSatellitesSwitch, block_inverted=True, default_restore_mode="RESTORE_DEFAULT_ON")
                 .extend(cv.COMPONENT_SCHEMA)
             ),
