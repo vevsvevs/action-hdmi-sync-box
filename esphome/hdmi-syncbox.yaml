@@ -1,37 +1,21 @@
-# Eurodomest HDMI Sync Box 2. gen (art. 3225765), plytka A4E32MGS02KR_V5, modul T1-U (BK7238)
-# Komponent zewnetrzny "syncbox": katalog components/syncbox obok tego pliku.
-#
-# Co robi:
-#  - tasma: UART2 na P0, 6,5 Mbaud 6N1 jak fabryczny firmware (inwerter na plytce), BRG, 28 sekcji
-#  - P24: zasilanie/enable tasmy (aktywne LOW), wylaczane razem ze swiatlem
-#  - wideo: odbior pola 48x27 RGB z naglowkiem i blokiem stanu ESP32 (4416 B) po SPI slave z DMA (P14-P17),
-#    mapowanie na boki, wykrywanie czarnych pasow, wygladzanie, nasycenie, jasnosc, auto-off
-#  - sceny = efekty ESPHome, kolor statyczny i malowanie sekcji z Home Assistant
-#  - przycisk P26: krotko = wlacz/wylacz, 3 s = reset ustawien (w tym Wi-Fi)
-#  - minutnik wylaczenia, liczniki FPS, czujnik sygnalu HDMI
-#  - synchronizacja HDMI to EFEKT swiatla "HDMI sync" (jak sceny); ESPHome pamieta efekt
-#    we flashu, wiec po zaniku zasilania box wraca do synchronizacji; bez sygnalu tasma jest czarna
-#  - tasma odswiezana co 1 s nawet bez zmian (uklady po zaklóceniu nie trzymaja smieci)
-#  - kalibracja kolorow obrazu w HA: poziomy czerni/bieli, balans bieli R/G/B, gamma, nasycenie
-#  - wejscie E1.31 (sACN) i WLED UDP: efekty "E1.31" / "WLED" -> LedFx, Hyperion, WLED, xLights
-#  - satelity: box wysyla kolory tasmy po E1.31 do innych swiatel (WLED, inne boxy z ESPHome);
-#    dla zarowek bez E1.31 jest text_sensor "Average color" (#RRGGBB) do automatyzacji w HA
-#
-# Hasla i klucze sa w secrets.yaml (wzor: secrets.yaml.example) - nie wpisuj ich tutaj.
+# Test profile for Eurodomest HDMI Sync Box 2nd gen (3225765, BK7238 T1-U).
+# The ESP32 runs its factory firmware. Install this configuration on the BK7238.
+# Setup and test checklist: README-stock-udp.md
 
 substitutions:
   name: hdmi-syncbox
   friendly_name: HDMI Sync Box
+  udp_smoothing_default_ms: "30"
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  min_version: 2026.11.0
+  loop_interval: 2ms
 
 bk72xx:
-  # generic-bk7238, nie t1-u: w module siedzi bootloader OpenBeken (klasyczny uklad Bekena,
-  # OTA jako RBL do partycji download 0x132000). Uklad t1-u szykuje OTA dla bootloadera Tuya
-  # i pod OBK "instaluje sie" bez efektu. Piny (P0, P24, P26, P14-P17) sa te same.
-  board: generic-bk7238
+  # Tuya layout already confirmed by OTA on this box.
+  board: generic-bk7238-tuya
   framework:
     version: recommended
     loglevel: warn
@@ -42,7 +26,7 @@ external_components:
       path: components
 
 logger:
-  level: DEBUG
+  level: INFO
   hardware_uart: UART1    # TX1 = P11 jak w fabrycznym firmware; P0 nalezy do tasmy
   baud_rate: 0            # bez wyjscia szeregowego: przy 115200 kazda linia logu wstrzymuje petle (linia statystyk 16-22 ms,
                           # dluzej niz klatka). Log idzie przez Wi-Fi. Do pracy z adapterem UART wpisz na ten czas 115200.
@@ -51,35 +35,39 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   power_save_mode: none
+  reboot_timeout: 0s
   ap:
     ssid: "${name}-fallback"
-    password: !secret ap_password
+    password: !secret fallback_password
 
 captive_portal:
 
 api:
   encryption:
-    key: !secret api_key
+    key: !secret hdmi_sync_api_key
+  reboot_timeout: 0s
 
 ota:
   - platform: esphome
-    password: !secret ota_password
 
 web_server:
   port: 80
   version: 3
+  local: true
+  log: false
+  ota: false
   sorting_groups:
     - id: grp_control
       name: "Control"
       sorting_weight: 10
     - id: grp_picture
-      name: "Picture: personal tuning"
+      name: "HDMI: Picture tuning"
       sorting_weight: 20
     - id: grp_color
-      name: "Strip color calibration"
+      name: "HDMI: Color calibration"
       sorting_weight: 30
     - id: grp_mounting
-      name: "Mounting calibration"
+      name: "HDMI: Mounting calibration"
       sorting_weight: 40
     - id: grp_status
       name: "Status"
@@ -88,21 +76,16 @@ web_server:
       name: "Service"
       sorting_weight: 60
 
-# ------------------------------------------------------------------ wejscie z sieci
-# Odbior E1.31/sACN (port 5568) - wlacz efekt "E1.31" na swietle. Universe 1, 28 sekcji x RGB = 84 kanaly.
-e131:
-  method: multicast        # unicast, jesli multicast w Twojej sieci nie dziala
-
-# Odbior protokolu WLED UDP realtime (port 21324) - efekt "WLED". Dziala z LedFx, Hyperion ("wled" device).
-wled:
-
-# ------------------------------------------------------------------ Sync Box
 syncbox:
   id: box
   enable_pin:
     number: P24
     inverted: true          # fizyczne LOW = tasma wlaczona
   color_order: BRG
+  udp_port: 19446
+  udp_timeout: 5s
+  udp_smoothing: ${udp_smoothing_default_ms}ms
+  source_transition: 250ms
   layout:
     left: 7
     top: 14
@@ -115,43 +98,43 @@ syncbox:
   refresh_interval: 1s      # ponowne wyslanie bufora, gdy nic sie nie zmienilo (0s = wylacz)
   average_color:
     name: "Average color"    # #RRGGBB, max 2 razy na sekunde; do automatyzacji HA dla zwyklych zarowek
+    entity_category: diagnostic
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 60
-  # Satelity: inne swiatla odbierajace E1.31 (WLED: Sync -> E1.31, albo drugi box z ESPHome z efektem e131).
-  # mode: average (sredni kolor), mirror (kopia sekcji 1:1), left/top/right/bottom (sredni kolor boku),
-  #       full (cale pole, np. 48x27 = 1296 px w kolejnych universach od universe)
-  # leds: ile pikseli RGB wyslac (dla pasków WLED np. 30); address: IP albo multicast
+  # Replace [] with the receiver list. Send one UDP datagram with RGB bytes in pixel order.
   satellites: []
-  # Przyklad: tasma dookola sufitu (61 diod) i lampa sufitowa (41 diod), obie na ESPHome z efektem e131.
+  satellites_switch:
+    name: "Satellites (UDP RAW)"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 20
   # satellites:
-  #   - name: "Sufit, obwod pokoju"
-  #     address: 192.168.1.61     # staly adres lampy
-  #     universe: 1               # jak w efekcie e131 lampy
-  #     mode: room                # kolory krawedzi ekranu rozlozone po scianach
-  #     walls:                    # sciany w kolejnosci tasmy lampy, od pierwszej diody (patrzac w strone TV)
-  #       - back: 14              # sciana za widzem
-  #       - left: 16
-  #       - front: 15             # sciana z TV
-  #       - right: 16
-  #     max_fps: 60               # pakiet po kazdej klatce obrazu; 30 = co druga
-  #     transition: 300ms
-  #     blur: 3
-  #     gamma: 2.8                # swiatlo ESPHome bez gamma_correct naklada 2.8
-  #   - name: "Lampa sufitowa"
+  #   - name: "Left lamp"
+  #     address: 192.168.1.61
+  #     port: 19446
+  #     mode: left
+  #     leds: 28
+  #     max_fps: 30
+  #     transition: 100ms
+  #   - name: "Room perimeter"
   #     address: 192.168.1.62
-  #     universe: 1
-  #     mode: average             # jeden kolor: srednia calej tasmy TV
-  #     leds: 41
-  #     max_fps: 60
-  #     transition: 500ms
-  #     gamma: 2.8
+  #     port: 19446
+  #     mode: room
+  #     walls:
+  #       - back: 14
+  #       - left: 16
+  #       - front: 15
+  #       - right: 16
+  #     blur: 3
   video:
     enabled: true
     spi_mode: 0
-    frame_size: 4416        # rozmiar bufora: 16 B naglowka + najwieksze pole 48 x 27 x 3 + 512 B bloku pomocniczego ESP32
-    grid_width: 48          # wymiary dla ramki bez naglowka; z naglowkiem uklad podaje ESP32
-    grid_height: 27
+    # Factory ESP32: 16 × 16 RGB, no header.
+    frame_size: 768
+    grid_width: 16
+    grid_height: 16
     pixel_order: RGB
     depth: 2                # ile komorek siatki od krawedzi brac do sredniej (3 = 20% ekranu = "splaszczone" kolory)
     smoothing: 0.2          # 0 = bez wygladzania, 0.9 = bardzo plynnie (przy interpolacji wystarczy malo)
@@ -167,40 +150,27 @@ syncbox:
       blue: 0.85            # niebieskawa biel -> mniej B
     gamma_correct: 1.8      # 1.0 = liniowo, 1.6-2.2 = kontrast i zywsze kolory
     letterbox_detection: true
-    signal_timeout: 1000ms
-    auto_off: true
-    log_frames: true        # na czas uruchamiania: co 60 klatek loguje pierwsze bajty
+    signal_timeout: 3s
+    log_frames: false
     interpolation: true     # plynne przejscia ~60 Hz miedzy klatkami z wolnego zrodla
   video_fps:
     name: "Video FPS"
+    entity_category: diagnostic
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 40
   led_fps:
     name: "Strip FPS"
+    entity_category: diagnostic
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 50
-  # Stan wejscia HDMI z ESP32 (firmware v14.4+): format i tryb HDR, licznik zanikow sygnalu.
-  hdmi_input:
-    name: "HDMI input"
-    web_server:
-      sorting_group_id: grp_status
-      sorting_weight: 20
-    icon: mdi:video-input-hdmi
-  hdmi_dropouts:
-    name: "HDMI dropouts"
-    web_server:
-      sorting_group_id: grp_status
-      sorting_weight: 30
-    icon: mdi:alert-circle-outline
-  # Konsola ESP32 po sieci (komendy, strojenie, wgrywanie firmware ESP32 bez kabla): tcp://<adres boxa>:2323.
-  # Pierwsza linia wyslana przez klienta to haslo.
-  esp32_console:
-    port: 2323
-    password: !secret console_password
   hdmi_signal:
     name: "HDMI signal"
+    entity_category: diagnostic
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 10
@@ -208,22 +178,17 @@ syncbox:
 light:
   - platform: syncbox
     id: strip
-    name: "TV backlight"
+    name: "Подсветка ТВ"
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 10
-    default_transition_length: 0s
+    default_transition_length: 300ms
     gamma_correct: 1.0
     restore_mode: RESTORE_DEFAULT_OFF
+    resume_effect: true
     effects:
       - syncbox_video:
-          name: "HDMI sync"
-      - e131:
-          name: "E1.31"
-          universe: 1
-          channels: RGB
-      - wled:
-          name: "WLED"
+          name: "Ambilight"
       - addressable_rainbow:
           name: "Rainbow"
           speed: 10
@@ -294,6 +259,20 @@ light:
               Color c = current_color;
               it[i] = Color((uint8_t) (c.r * v / 255), (uint8_t) (c.g * v / 255), (uint8_t) (c.b * v / 255));
             }
+
+text_sensor:
+  - platform: template
+    id: current_ambilight_source
+    name: "Источник Ambilight"
+    icon: mdi:video-switch
+    lambda: |-
+      const char *source = id(box).get_source();
+      if (id(current_ambilight_source).has_state() && id(current_ambilight_source).get_state() == source)
+        return {};
+      return {source};
+    update_interval: 500ms
+    web_server:
+      sorting_group_id: grp_status
 
 # ------------------------------------------------------------------ parametry wideo
 # Kalibracja kolorow: wyswietl na TV biala plansze; suwakami balansu R/G/B doprowadz tasme do bieli.
@@ -420,8 +399,8 @@ number:
   - platform: template
     name: "Video: brightness"
     web_server:
-      sorting_group_id: grp_picture
-      sorting_weight: 10
+      sorting_group_id: grp_control
+      sorting_weight: 25
     id: video_brightness
     optimistic: true
     restore_value: true
@@ -460,6 +439,21 @@ number:
     step: 0.05
     on_value:
       - lambda: id(box).set_smoothing(x);
+  - platform: template
+    name: "UDP RAW: smoothing"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 26
+    id: udp_smoothing_ms
+    optimistic: true
+    restore_value: true
+    initial_value: ${udp_smoothing_default_ms}
+    min_value: 0
+    max_value: 250
+    step: 5
+    unit_of_measurement: "ms"
+    on_value:
+      - lambda: id(box).set_udp_smoothing(static_cast<uint32_t>(x));
   - platform: template
     name: "Video: sampling depth"
     web_server:
@@ -658,17 +652,6 @@ switch:
     turn_off_action:
       - lambda: id(box).set_log_sections(false);
   - platform: template
-    name: "Satellites (E1.31)"
-    web_server:
-      sorting_group_id: grp_control
-      sorting_weight: 20
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
-    turn_on_action:
-      - lambda: id(box).set_satellites_enabled(true);
-    turn_off_action:
-      - lambda: id(box).set_satellites_enabled(false);
-  - platform: template
     name: "Video: letterbox detection"
     web_server:
       sorting_group_id: grp_picture
@@ -690,17 +673,6 @@ switch:
       - lambda: id(box).set_interpolation(true);
     turn_off_action:
       - lambda: id(box).set_interpolation(false);
-  - platform: template
-    name: "Video: strip off without signal"
-    web_server:
-      sorting_group_id: grp_picture
-      sorting_weight: 90
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_ON
-    turn_on_action:
-      - lambda: id(box).set_auto_off(true);
-    turn_off_action:
-      - lambda: id(box).set_auto_off(false);
 
 script:
   - id: countdown
