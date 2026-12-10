@@ -9,7 +9,6 @@
 #include <string>
 #include <vector>
 
-#include "frame_transition.h"
 #include "input_activity.h"
 
 #include "esphome/core/color.h"
@@ -138,7 +137,7 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_hdmi_smoothing(float fraction) { this->hdmi_smoothing_ = clamp(fraction, 0.0f, 0.95f); }
+  void set_hdmi_smoothing(float fraction) { this->hdmi_smoothing_ = clamp(fraction, 0.0f, 0.99f); }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -225,7 +224,7 @@ class SyncBox : public Component {
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
-  void set_hdmi_interpolation(uint8_t percent) { this->hdmi_interpolation_ = percent; }
+  void set_hdmi_interpolation(bool enabled) { this->hdmi_interpolation_ = enabled; }
   void set_side_offset(uint8_t side, uint8_t cells) {
     if (side < 4)
       this->side_offset_[side] = cells;
@@ -257,7 +256,6 @@ class SyncBox : public Component {
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
-  void set_udp_interpolation(uint8_t percent) { this->udp_interpolation_ = percent; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool manages_output() const;
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
@@ -290,9 +288,8 @@ class SyncBox : public Component {
  protected:
   void build_sequence_();
   bool process_frame_();
-  bool poll_raw_(uint32_t now);
+  void poll_raw_(uint32_t now);
   bool update_source_();
-  void update_udp_target_(bool source_changed, bool received);
   void render_hdmi_frame_(bool source_changed);
   void interpolate_hdmi_(uint32_t now_us);
   void render_output_();
@@ -339,7 +336,7 @@ class SyncBox : public Component {
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
   float hdmi_smoothing_{0.2f};
-  uint8_t hdmi_interpolation_{100};
+  bool hdmi_interpolation_{true};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -386,7 +383,8 @@ class SyncBox : public Component {
   std::vector<float> hdmi_levels_;
   std::vector<float> hdmi_from_, hdmi_to_, hdmi_current_;
   uint32_t hdmi_frame_interval_us_{100000};
-  uint32_t last_hdmi_frame_us_{0}, last_hdmi_write_us_{0}, hdmi_transition_us_{0};
+  uint32_t last_hdmi_frame_us_{0}, last_hdmi_write_us_{0};
+  bool hdmi_interpolating_{false};
   std::vector<Color> seg_colors_;
 
   // stan
@@ -399,12 +397,9 @@ class SyncBox : public Component {
   uint16_t raw_port_{19446};
   uint32_t raw_timeout_ms_{5000};
   uint32_t raw_retry_ms_{0};
-  uint32_t udp_smoothing_us_{0};
-  uint8_t udp_interpolation_{75};
-  FrameCadence udp_cadence_{16667};
-  FrameTransition udp_transition_;
+  uint32_t udp_smoothing_us_{100000};
   uint32_t source_transition_us_{250000};
-  uint32_t next_output_us_{0};
+  uint32_t next_output_us_{0}, last_output_us_{0};
   bool raw_open_attempted_{false}, output_active_{false};
   bool signal_{false};
   HdmiActivity hdmi_activity_;
