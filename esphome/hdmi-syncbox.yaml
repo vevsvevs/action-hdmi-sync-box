@@ -62,8 +62,8 @@ web_server:
     - id: grp_control
       name: "Control"
       sorting_weight: 10
-    - id: grp_general
-      name: "Settings - General"
+    - id: grp_ambilight
+      name: "Ambilight"
       sorting_weight: 20
     - id: grp_picture
       name: "Picture: personal tuning"
@@ -417,10 +417,10 @@ number:
     on_value:
       - lambda: id(box).set_video_white(x);
   - platform: template
-    name: "Video: brightness"
+    name: "Ambilight: brightness"
     entity_category: config
     web_server:
-      sorting_group_id: grp_general
+      sorting_group_id: grp_ambilight
       sorting_weight: 25
     id: video_brightness
     optimistic: true
@@ -463,10 +463,10 @@ number:
     on_value:
       - lambda: id(box).set_hdmi_smoothing(x);
   - platform: template
-    name: "UDP RAW: Response time"
+    name: "Ambilight: UDP RAW filter"
     entity_category: config
     web_server:
-      sorting_group_id: grp_udp
+      sorting_group_id: grp_ambilight
       sorting_weight: 26
     id: udp_response_time_ms
     optimistic: true
