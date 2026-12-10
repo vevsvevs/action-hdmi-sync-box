@@ -657,6 +657,7 @@ switch:
       sorting_weight: 80
     icon: mdi:text-box-search-outline
     entity_category: diagnostic
+    disabled_by_default: true
     optimistic: true
     restore_mode: ALWAYS_OFF
     turn_on_action:
