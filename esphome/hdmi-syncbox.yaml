@@ -48,6 +48,7 @@ api:
     key: !secret hdmi_sync_api_key
   reboot_timeout: 0s
 
+# Keep network installs from ESPHome Device Builder.
 ota:
   - platform: esphome
 
@@ -65,20 +66,23 @@ web_server:
       name: "Settings - General"
       sorting_weight: 20
     - id: grp_picture
-      name: "Settings - HDMI Picture"
+      name: "Picture: personal tuning"
       sorting_weight: 30
     - id: grp_color
-      name: "Settings - HDMI Color"
+      name: "Strip color calibration"
       sorting_weight: 40
     - id: grp_mounting
-      name: "Settings - HDMI Mounting"
+      name: "Mounting calibration"
       sorting_weight: 50
     - id: grp_udp
       name: "Settings - UDP RAW"
       sorting_weight: 60
+    - id: grp_sensors
+      name: "Sensors"
+      sorting_weight: 70
     - id: grp_status
       name: "Diagnostics"
-      sorting_weight: 70
+      sorting_weight: 80
 
 syncbox:
   id: box
@@ -159,7 +163,7 @@ syncbox:
     log_frames: false
     interpolation: true
   video_fps:
-    name: "HDMI FPS"
+    name: "Video FPS"
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_status
@@ -289,7 +293,7 @@ text_sensor:
 # Apply restored settings through on_value so the controls and device agree after reboot.
 number:
   - platform: template
-    name: "HDMI: Inner fill"
+    name: "Video: inner fill"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -306,7 +310,7 @@ number:
     on_value:
       - lambda: id(box).set_inner_mix(x / 100.0f);
   - platform: template
-    name: "HDMI: Dim on dark center"
+    name: "Video: dim on dark center"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -323,7 +327,7 @@ number:
     on_value:
       - lambda: id(box).set_inner_dim(x / 100.0f);   # 0 disables dimming. At 100%, edge brightness is limited by the center.
   - platform: template
-    name: "HDMI: Color white balance R"
+    name: "Color: white balance R"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -338,7 +342,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(0, x);
   - platform: template
-    name: "HDMI: Color white balance G"
+    name: "Color: white balance G"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -353,7 +357,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(1, x);
   - platform: template
-    name: "HDMI: Color white balance B"
+    name: "Color: white balance B"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -368,7 +372,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(2, x);
   - platform: template
-    name: "HDMI: Color gamma"
+    name: "Color: gamma"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -383,7 +387,7 @@ number:
     on_value:
       - lambda: id(box).set_video_gamma(x);
   - platform: template
-    name: "HDMI: Color black level"
+    name: "Color: black level"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -398,7 +402,7 @@ number:
     on_value:
       - lambda: id(box).set_video_black(x);
   - platform: template
-    name: "HDMI: Color white level"
+    name: "Color: white level"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -413,7 +417,7 @@ number:
     on_value:
       - lambda: id(box).set_video_white(x);
   - platform: template
-    name: "Ambilight: Brightness"
+    name: "Video: brightness"
     entity_category: config
     web_server:
       sorting_group_id: grp_general
@@ -429,7 +433,7 @@ number:
     on_value:
       - lambda: id(box).set_video_brightness(x / 100.0f);
   - platform: template
-    name: "HDMI: Saturation"
+    name: "Video: saturation"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -444,7 +448,7 @@ number:
     on_value:
       - lambda: id(box).set_saturation(x);
   - platform: template
-    name: "HDMI: Frame smoothing factor"
+    name: "Video: smoothing"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -475,7 +479,7 @@ number:
     on_value:
       - lambda: id(box).set_udp_smoothing(static_cast<uint32_t>(x));
   - platform: template
-    name: "HDMI: Sampling depth"
+    name: "Video: sampling depth"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -491,7 +495,7 @@ number:
       - lambda: id(box).set_depth((uint8_t) x);
   # Cross-channel mixing changes saturated colors while keeping neutral grays.
   - platform: template
-    name: "HDMI: Color mix G into red"
+    name: "Color: mix G into red"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -507,7 +511,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
   - platform: template
-    name: "HDMI: Color mix B into red"
+    name: "Color: mix B into red"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -523,7 +527,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
   - platform: template
-    name: "HDMI: Color mix R into green"
+    name: "Color: mix R into green"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -539,7 +543,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
   - platform: template
-    name: "HDMI: Color mix B into green"
+    name: "Color: mix B into green"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -555,7 +559,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
   - platform: template
-    name: "HDMI: Color mix R into blue"
+    name: "Color: mix R into blue"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -571,7 +575,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
   - platform: template
-    name: "HDMI: Color mix G into blue"
+    name: "Color: mix G into blue"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -588,7 +592,7 @@ number:
       - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
   # This is a multiplier for the global HDMI gamma on the blue channel.
   - platform: template
-    name: "HDMI: Color blue gamma"
+    name: "Color: blue gamma"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -603,7 +607,7 @@ number:
     on_value:
       - lambda: id(box).set_gamma_channel(2, x);
   - platform: template
-    name: "HDMI: Mounting left side offset"
+    name: "Mounting: left side offset"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -617,7 +621,7 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_LEFT, (uint8_t) x);
   - platform: template
-    name: "HDMI: Mounting top side offset"
+    name: "Mounting: top side offset"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -631,7 +635,7 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_TOP, (uint8_t) x);
   - platform: template
-    name: "HDMI: Mounting right side offset"
+    name: "Mounting: right side offset"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -660,7 +664,7 @@ switch:
     turn_off_action:
       - lambda: id(box).set_log_sections(false);
   - platform: template
-    name: "HDMI: Letterbox detection"
+    name: "Video: letterbox detection"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -672,7 +676,7 @@ switch:
     turn_off_action:
       - lambda: id(box).set_letterbox_detection(false);
   - platform: template
-    name: "HDMI: Frame interpolation"
+    name: "Video: frame interpolation"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture
@@ -689,10 +693,9 @@ binary_sensor:
   - platform: gpio
     id: user_button
     name: "Physical button"
-    entity_category: diagnostic
     web_server:
-      sorting_group_id: grp_status
-      sorting_weight: 70
+      sorting_group_id: grp_sensors
+      sorting_weight: 10
     pin:
       number: P26
       mode:
