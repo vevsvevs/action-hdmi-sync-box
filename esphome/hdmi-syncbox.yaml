@@ -714,7 +714,7 @@ binary_sensor:
 button:
   - platform: factory_reset
     id: do_factory_reset
-    name: "RZ (incl. Wi-Fi)"
+    name: "Reset (incl. Wi-Fi)"
     disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
