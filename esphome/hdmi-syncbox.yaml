@@ -195,7 +195,7 @@ light:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 10
-    default_transition_length: 0s
+    default_transition_length: 250ms
     gamma_correct: 1.0
     restore_mode: RESTORE_DEFAULT_OFF
     resume_effect: true
@@ -666,18 +666,6 @@ number:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
 
 switch:
-  - platform: template
-    name: "Manual light dithering"
-    entity_category: diagnostic
-    web_server:
-      sorting_group_id: grp_status
-      sorting_weight: 85
-    optimistic: true
-    restore_mode: ALWAYS_OFF
-    turn_on_action:
-      - lambda: id(box).set_manual_dithering(true);
-    turn_off_action:
-      - lambda: id(box).set_manual_dithering(false);
   - platform: template
     name: "Section log"
     web_server:

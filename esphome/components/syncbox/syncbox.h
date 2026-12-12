@@ -254,9 +254,9 @@ class SyncBox : public Component {
   // Tryb ustawia efekt swiatla "Synchronizacja HDMI" (SyncBoxVideoEffect): start = MODE_VIDEO, stop = MODE_LIGHT.
   void set_mode(SyncBoxMode m);
   void set_strip_dither_rate(uint16_t hz);
-  void set_manual_dithering(bool enabled) { this->manual_dithering_ = enabled; }
   bool uses_strip_worker() const { return this->strip_worker_enabled_; }
   bool uses_animation() const;
+  bool uses_manual_light() const;
   bool uses_output_dithering() const;
   void queue_strip_levels(std::vector<uint16_t> &levels, bool force);
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
@@ -346,7 +346,6 @@ class SyncBox : public Component {
   std::vector<uint8_t> strip_sent_colors_;
   std::vector<uint8_t> strip_report_colors_;
   uint16_t strip_dither_rate_hz_{800};
-  bool manual_dithering_{false};
 
   // uklad tasmy
   uint8_t sides_[4]{7, 14, 7, 0};
@@ -483,6 +482,8 @@ class SyncBox : public Component {
 class SyncBoxLight : public light::AddressableLight {
  public:
   void setup() override;
+  void setup_state(light::LightState *state) override;
+  void update_state(light::LightState *state) override;
   void write_state(light::LightState *state) override;
   std::unique_ptr<light::LightTransformer> create_default_transition() override;
   void dump_config() override;
@@ -505,6 +506,8 @@ class SyncBoxLight : public light::AddressableLight {
   }
 
   bool is_on() const { return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on(); }
+  bool is_transitioning() const { return this->state_parent_ != nullptr && this->state_parent_->is_transitioning(); }
+  void update_transition_default();
   bool is_requested_on() const { return this->state_parent_ != nullptr && this->state_parent_->remote_values.is_on(); }
   // Wpisuje kolory wideo do bufora (z korekcja i jasnoscia swiatla) i planuje wyslanie.
   void reset_precision();
@@ -538,6 +541,7 @@ class SyncBoxLight : public light::AddressableLight {
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
+  uint32_t manual_transition_ms_{0};
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
   bool subframes_{false};

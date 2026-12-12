@@ -271,9 +271,12 @@ bool SyncBox::uses_animation() const {
   return this->mode_ == MODE_LIGHT && this->light_ != nullptr && this->light_->is_effect_active();
 }
 
+bool SyncBox::uses_manual_light() const {
+  return this->mode_ == MODE_LIGHT ? !this->uses_animation() : this->source_ == AmbilightSource::MANUAL;
+}
+
 bool SyncBox::uses_output_dithering() const {
-  return this->light_->get_dithering() &&
-         (this->source_ != AmbilightSource::MANUAL || this->uses_animation() || this->manual_dithering_);
+  return this->light_->get_dithering() && (!this->uses_manual_light() || this->light_->is_transitioning());
 }
 
 const char *SyncBox::get_source() const {
@@ -384,6 +387,8 @@ void SyncBox::stop_strip_timer_() {
 }
 
 bool SyncBox::update_strip_clock_() {
+  if (this->light_ != nullptr)
+    this->light_->update_transition_default();
   const bool active = this->light_ != nullptr && this->light_->is_on() && this->uses_output_dithering();
   const uint32_t period = active ? (1000000U + this->strip_dither_rate_hz_ / 2) / this->strip_dither_rate_hz_ : 0;
   if (period == this->strip_output_period_us_ && (!this->strip_worker_enabled_ || this->strip_dma_ready_))
@@ -1734,10 +1739,30 @@ std::unique_ptr<light::LightTransformer> SyncBoxLight::create_default_transition
   return LightOutput::create_default_transition();
 }
 
+void SyncBoxLight::setup_state(light::LightState *state) {
+  AddressableLight::setup_state(state);
+  this->manual_transition_ms_ = state->get_default_transition_length();
+}
+
+void SyncBoxLight::update_state(light::LightState *state) {
+  AddressableLight::update_state(state);
+  this->update_transition_default();
+}
+
+void SyncBoxLight::update_transition_default() {
+  if (this->state_parent_ == nullptr || this->parent_ == nullptr)
+    return;
+  const uint32_t duration = this->parent_->uses_manual_light() ? this->manual_transition_ms_ : 0U;
+  if (this->state_parent_->get_default_transition_length() != duration)
+    this->state_parent_->set_default_transition_length(duration);
+}
+
 void SyncBoxLight::write_state(light::LightState *state) {
   if (this->parent_ == nullptr || this->strip_colors_.color_data == nullptr || state == nullptr)
     return;
   if (!state->current_values.is_on()) {
+    if (state->is_transitioning() && state->remote_values.is_on())
+      return;
     this->reset_precision();
     std::fill(this->vid_f_.begin(), this->vid_f_.end(), 0.0f);
     std::fill(this->output_rgb_.begin(), this->output_rgb_.end(), 0);
