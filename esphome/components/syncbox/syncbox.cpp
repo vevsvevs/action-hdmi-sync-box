@@ -60,6 +60,9 @@ static constexpr uint32_t STRIP_DMA_CHANNEL = GDMA_CHANNEL_4;
 static constexpr uint32_t UART2_FIFO_PORT_REG = 0x0080220C;
 static StaticSemaphore_t strip_dma_done_storage;
 static SemaphoreHandle_t strip_dma_done = nullptr;
+static StaticSemaphore_t strip_wire_mutex_storage;
+static SemaphoreHandle_t strip_wire_mutex = nullptr;
+static TaskHandle_t strip_worker_task = nullptr;
 
 static void strip_dma_finished(UINT32) {
   BaseType_t higher_priority_task_woken = pdFALSE;
@@ -68,6 +71,34 @@ static void strip_dma_finished(UINT32) {
     ::vTaskSwitchContext();
 }
 #endif
+
+// Read the RTOS clock without sharing Arduino micros()'s rollover state
+// between the strip task and the ESPHome task.
+static uint32_t strip_wire_micros() {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+  const InterruptLock lock;
+  const auto read_counter = []() -> uint32_t {
+    REG_WRITE(TIMER0_2_READ_CTL, TIMER0_2_READ_OP_BIT);
+    for (unsigned attempt = 0; attempt < 1000; ++attempt) {
+      if ((REG_READ(TIMER0_2_READ_CTL) & TIMER0_2_READ_OP_BIT) == 0)
+        return REG_READ(TIMER0_2_READ_VALUE);
+    }
+    return 0U;
+  };
+  uint32_t tick = xTaskGetTickCountFromISR();
+  const bool pending = (REG_READ(TIMER0_2_CTL) & TIMERCTL0_INT_BIT) != 0;
+  uint32_t ticks = read_counter();
+  if (pending) {
+    tick++;
+  } else if ((REG_READ(TIMER0_2_CTL) & TIMERCTL0_INT_BIT) != 0) {
+    tick++;
+    ticks = read_counter();
+  }
+  return tick * (portTICK_PERIOD_MS * 1000U) + ticks / 26U;
+#else
+  return micros();
+#endif
+}
 
 static void wait_strip_uart_fifo() {
   while ((REG_READ(UART2_FIFO_STATUS_REG) & UART_TX_FIFO_EMPTY_BIT) == 0) {
@@ -78,11 +109,17 @@ static void wait_strip_uart_fifo() {
 // Timer 1 is available on this build with BLE disabled.
 static constexpr uint32_t STRIP_TIMER_CHANNEL = BKTIMER1;
 static volatile uint32_t strip_timer_ticks = 0;
+static volatile bool strip_timer_wake_main = true;
 
 static void strip_timer_tick(UINT8) {
   strip_timer_ticks = strip_timer_ticks + 1U;
   BaseType_t higher_priority_task_woken = pdFALSE;
-  App.wake_loop_isrsafe(&higher_priority_task_woken);
+#if CFG_GENERAL_DMA
+  if (strip_worker_task != nullptr)
+    vTaskNotifyGiveFromISR(strip_worker_task, &higher_priority_task_woken);
+#endif
+  if (strip_timer_wake_main)
+    App.wake_loop_isrsafe(&higher_priority_task_woken);
   if (higher_priority_task_woken != pdFALSE)
     ::vTaskSwitchContext();
 }
@@ -115,7 +152,7 @@ void SyncBox::setup() {
   Serial2.begin(UART_BAUD, SERIAL_6N1);
   this->setup_strip_dma_();
   this->uart_ready_ = true;
-  this->last_tx_end_us_ = micros();
+  this->last_tx_end_us_ = strip_wire_micros();
 
   this->build_sequence_();
   const size_t channels = this->seq_.size() * 3;
@@ -317,8 +354,12 @@ void SyncBox::start_strip_timer_(uint32_t period_us) {
   config.div = 1;
   config.period = period_us;
   config.t_Int_Handler = strip_timer_tick;
+  strip_timer_wake_main = true;
   this->strip_timer_running_ = bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) == BK_TIMER_SUCCESS;
   if (this->strip_timer_running_) {
+#if CFG_GENERAL_DMA
+    this->strip_worker_enabled_ = strip_worker_task != nullptr && this->strip_dma_ready_;
+#endif
     uint32_t channel = STRIP_TIMER_CHANNEL;
     bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel);
   }
@@ -328,6 +369,7 @@ void SyncBox::start_strip_timer_(uint32_t period_us) {
 }
 
 void SyncBox::stop_strip_timer_() {
+  this->cancel_strip_queue_();
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
   if (this->strip_timer_running_) {
     uint32_t channel = STRIP_TIMER_CHANNEL;
@@ -338,10 +380,13 @@ void SyncBox::stop_strip_timer_() {
 }
 
 bool SyncBox::strip_output_due_(uint32_t now, uint32_t period_us, bool first) {
-  if (first) {
+  if (first || period_us != this->strip_output_period_us_ ||
+      (this->strip_worker_enabled_ && !this->strip_dma_ready_)) {
     this->stop_strip_timer_();
     this->start_strip_timer_(period_us);
+    this->strip_output_period_us_ = period_us;
     this->next_output_us_ = now;
+    first = true;
   }
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
   if (this->strip_timer_running_) {
@@ -375,6 +420,10 @@ void SyncBox::render_output_() {
   const bool first = !this->output_active_;
   const bool dither = this->light_->get_dithering();
   uint32_t period = dither ? 2500U : 16667U;
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+  if (dither && this->strip_dma_ready_ && strip_worker_task != nullptr)
+    period = 1250U;
+#endif
   if (test_rate != 0)
     period = (1000000U + test_rate / 2) / test_rate;
   if (!this->strip_output_due_(now, period, first))
@@ -384,6 +433,12 @@ void SyncBox::render_output_() {
   if (test_rate != 0) {
     this->render_strip_test_(first);
     return;
+  }
+
+  {
+    const InterruptLock lock;
+    if (this->strip_frame_pending_)
+      return;
   }
 
   this->light_->set_subframes(dither);
@@ -417,31 +472,48 @@ void SyncBox::render_strip_test_(bool first) {
     this->strip_test_frame_.assign(this->seq_.size() * 3, 0);
     for (size_t i = 0; i < this->strip_test_frame_.size(); i += 3)
       this->strip_test_frame_[i] = 16;
-    this->strip_test_timing_ = {};
+    {
+      const InterruptLock lock;
+      this->strip_test_timing_ = {};
+    }
   }
-  this->transmit(this->strip_test_frame_.data(), this->seq_.size(), true, false);
+  if (first || !this->strip_worker_enabled_) {
+    this->transmit(this->strip_test_frame_.data(), this->seq_.size(), true, false);
+    if (!this->strip_worker_enabled_)
+      this->record_strip_test_frame_(this->last_tx_end_us_);
+  }
 
+  decltype(this->strip_test_timing_) timing;
+  {
+    const InterruptLock lock;
+    timing = this->strip_test_timing_;
+    if (timing.reported || timing.previous_us - timing.first_us < 3000000U)
+      return;
+    this->strip_test_timing_.reported = true;
+  }
+  const uint32_t elapsed_us = timing.previous_us - timing.first_us;
+  ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms, clock %s, TX %s, output %s",
+           static_cast<unsigned>(this->strip_test_output_hz_), timing.intervals * 1000000.0f / elapsed_us,
+           timing.min_us / 1000.0f, timing.max_us / 1000.0f,
+           this->strip_timer_running_ ? "hardware timer" : "main loop",
+           this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU",
+           this->strip_worker_enabled_ ? "worker" : "main loop");
+}
+
+void SyncBox::record_strip_test_frame_(uint32_t sent_us) {
+  const InterruptLock lock;
   auto &timing = this->strip_test_timing_;
-  const uint32_t sent_us = this->last_tx_end_us_;
-  if (first) {
+  if (timing.reported)
+    return;
+  if (timing.first_us == 0) {
     timing.first_us = sent_us;
-    timing.previous_us = sent_us;
-  } else if (!timing.reported) {
+  } else {
     const uint32_t interval_us = sent_us - timing.previous_us;
-    timing.previous_us = sent_us;
     timing.min_us = std::min(timing.min_us, interval_us);
     timing.max_us = std::max(timing.max_us, interval_us);
     timing.intervals++;
-    const uint32_t elapsed_us = sent_us - timing.first_us;
-    if (elapsed_us >= 3000000U) {
-      timing.reported = true;
-      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms, clock %s, TX %s",
-               static_cast<unsigned>(this->strip_test_output_hz_), timing.intervals * 1000000.0f / elapsed_us,
-               timing.min_us / 1000.0f, timing.max_us / 1000.0f,
-               this->strip_timer_running_ ? "hardware timer" : "main loop",
-               this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
-    }
   }
+  timing.previous_us = sent_us;
 }
 
 void SyncBox::build_sequence_() {
@@ -505,10 +577,21 @@ void SyncBox::setup_strip_dma_() {
   gdma_ctrl(CMD_GDMA_CFG_WORK_MODE, &channel);
   gdma_ctrl(CMD_GDMA_CFG_SRCADDR_LOOP, &channel);
   this->strip_dma_ready_ = true;
+#if !CFG_SUPPORT_BLE
+  const size_t strip_bytes = this->total_segments() * 24U;
+  this->tx_buf_.reserve(strip_bytes);
+  this->strip_pending_buf_.reserve(strip_bytes);
+  this->strip_worker_buf_.reserve(strip_bytes);
+  strip_wire_mutex = xSemaphoreCreateMutexStatic(&strip_wire_mutex_storage);
+  const UBaseType_t priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
+  if (xTaskCreate([](void *box) { static_cast<SyncBox *>(box)->strip_worker_loop_(); }, "syncbox_tx", 768, this,
+                  priority, &strip_worker_task) != pdPASS)
+    ESP_LOGW(TAG, "Could not start strip output task; using main-loop transmission");
+#endif
 #endif
 }
 
-bool SyncBox::write_strip_dma_(size_t bytes) {
+bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
   if (!this->strip_dma_ready_)
     return false;
@@ -517,7 +600,7 @@ bool SyncBox::write_strip_dma_(size_t bytes) {
   channel.channel = STRIP_DMA_CHANNEL;
   xSemaphoreTake(strip_dma_done, 0);
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
-  channel.param = reinterpret_cast<uintptr_t>(this->tx_buf_.data());
+  channel.param = reinterpret_cast<uintptr_t>(frame);
   gdma_ctrl(CMD_GDMA_SET_SRC_START_ADDR, &channel);
   channel.param = bytes;
   gdma_ctrl(CMD_GDMA_SET_TRANS_LENGTH, &channel);
@@ -544,16 +627,84 @@ bool SyncBox::write_strip_dma_(size_t bytes) {
   wait_strip_uart_fifo();
   delayMicroseconds(this->reset_us_ + 3);
 #else
+  (void) frame;
   (void) bytes;
 #endif
   return false;
+}
+
+void SyncBox::cancel_strip_queue_() {
+  const InterruptLock lock;
+  if (!this->strip_worker_enabled_)
+    return;
+  this->strip_worker_enabled_ = false;
+  this->strip_frame_pending_ = false;
+  this->strip_worker_generation_++;
+}
+
+void SyncBox::strip_worker_loop_() {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+  uint32_t generation = 0;
+  bool repeat = false;
+  while (true) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    {
+      const InterruptLock lock;
+      if (!this->strip_worker_enabled_)
+        continue;
+      if (generation != this->strip_worker_generation_) {
+        generation = this->strip_worker_generation_;
+        repeat = false;
+      }
+      if (this->strip_frame_pending_) {
+        this->strip_worker_buf_.swap(this->strip_pending_buf_);
+        repeat = this->strip_frame_repeat_;
+        this->strip_frame_pending_ = false;
+      } else if (!repeat) {
+        continue;
+      }
+    }
+    xSemaphoreTake(strip_wire_mutex, portMAX_DELAY);
+    // The main task may have stopped this generation while the previous write drained.
+    bool current;
+    {
+      const InterruptLock lock;
+      current = this->strip_worker_enabled_ && generation == this->strip_worker_generation_;
+    }
+    if (current) {
+      this->write_strip_frame_(this->strip_worker_buf_.data(), this->strip_worker_buf_.size());
+      const InterruptLock lock;
+      if (repeat && generation == this->strip_worker_generation_)
+        this->record_strip_test_frame_(this->last_tx_end_us_);
+    }
+    xSemaphoreGive(strip_wire_mutex);
+  }
+#endif
+}
+
+void SyncBox::write_strip_frame_(const uint8_t *frame, size_t bytes) {
+  const int32_t since = static_cast<int32_t>(strip_wire_micros() - this->last_tx_end_us_);
+  if (since < static_cast<int32_t>(this->reset_us_))
+    delayMicroseconds(this->reset_us_ - std::max<int32_t>(since, 0) + 1U);
+
+  if (this->write_strip_dma_(frame, bytes)) {
+    wait_strip_uart_fifo();
+  } else {
+    const InterruptLock lock;
+    Serial2.write(frame, bytes);
+    wait_strip_uart_fifo();
+  }
+  delayMicroseconds(3);
+  this->last_tx_end_us_ = strip_wire_micros();
+  this->last_tx_ms_ = millis();
+  this->frames_out_ = this->frames_out_ + 1U;
 }
 
 void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on, [[maybe_unused]] bool update_satellites) {
   if (!this->uart_ready_ || num_leds == 0)
     return;
   const size_t need = num_leds * 24;
-  if (this->tx_buf_.size() < need)
+  if (this->tx_buf_.size() != need)
     this->tx_buf_.resize(need);
 
   size_t k = 0;
@@ -572,22 +723,29 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on, [[may
     delayMicroseconds(2000);
   }
 
-  // odstęp (reset) od końca poprzedniej ramki
-  const uint32_t since = micros() - this->last_tx_end_us_;
-  if (since < this->reset_us_)
-    delayMicroseconds(this->reset_us_ - since);
-
-  if (this->write_strip_dma_(k)) {
-    wait_strip_uart_fifo();
+  if (light_on && this->strip_worker_enabled_ && this->manages_output()) {
+    const InterruptLock lock;
+    this->strip_pending_buf_.swap(this->tx_buf_);
+    this->strip_frame_repeat_ = !update_satellites;
+    this->strip_frame_pending_ = true;
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+    // The test task can repeat the prepared frame without waking ESPHome on every tick.
+    strip_timer_wake_main = !this->strip_frame_repeat_;
+#endif
   } else {
-    InterruptLock lock;  // ~0,8 ms dla 28 sekcji; bez dziur w strumieniu
-    Serial2.write(this->tx_buf_.data(), k);
-    wait_strip_uart_fifo();
+    this->cancel_strip_queue_();
+    if (!light_on)
+      this->output_active_ = false;
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+    if (strip_worker_task != nullptr)
+      xSemaphoreTake(strip_wire_mutex, portMAX_DELAY);
+#endif
+    this->write_strip_frame_(this->tx_buf_.data(), k);
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+    if (strip_worker_task != nullptr)
+      xSemaphoreGive(strip_wire_mutex);
+#endif
   }
-  delayMicroseconds(3);  // ostatni bajt w rejestrze przesuwnym
-  this->last_tx_end_us_ = micros();
-  this->last_tx_ms_ = millis();
-  this->frames_out_++;
 
   this->update_average_(rgb, num_leds, light_on);
 #ifdef SYNCBOX_SATELLITES
@@ -661,8 +819,9 @@ void SyncBox::loop() {
     const uint32_t fin = this->frames_total_;
     this->video_fps_ = (fin - this->stats_frames_in_) / dt;
     this->stats_frames_in_ = fin;
-    this->led_fps_ = (this->frames_out_ - this->stats_frames_out_) / dt;
-    this->stats_frames_out_ = this->frames_out_;
+    const uint32_t strip_frames = this->frames_out_;
+    this->led_fps_ = (strip_frames - this->stats_frames_out_) / dt;
+    this->stats_frames_out_ = strip_frames;
     this->last_stats_ms_ = now;
 #ifdef USE_SENSOR
     const auto publish_fps = [](sensor::Sensor *sensor, float fps) {

@@ -667,9 +667,11 @@ select:
       - "400 Hz"
       - "500 Hz"
       - "600 Hz"
+      - "700 Hz"
+      - "800 Hz"
     on_value:
       - lambda: |-
-          constexpr uint16_t rates[] = {0, 240, 300, 400, 500, 600};
+          constexpr uint16_t rates[] = {0, 240, 300, 400, 500, 600, 700, 800};
           id(box).set_strip_test_rate(rates[i]);
 
 switch:

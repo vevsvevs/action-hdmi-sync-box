@@ -298,8 +298,12 @@ class SyncBox : public Component {
   void stop_strip_timer_();
   bool strip_output_due_(uint32_t now, uint32_t period_us, bool first);
   void render_strip_test_(bool first);
+  void record_strip_test_frame_(uint32_t sent_us);
   void setup_strip_dma_();
-  bool write_strip_dma_(size_t bytes);
+  bool write_strip_dma_(const uint8_t *frame, size_t bytes);
+  void write_strip_frame_(const uint8_t *frame, size_t bytes);
+  void strip_worker_loop_();
+  void cancel_strip_queue_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -323,10 +327,16 @@ class SyncBox : public Component {
   uint32_t reset_us_{300};
   std::vector<uint8_t> tx_buf_;
   uint32_t last_tx_end_us_{0};
-  uint32_t last_tx_ms_{0};
+  volatile uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // 0 = bez okresowego odswiezania
   bool uart_ready_{false};
-  bool strip_dma_ready_{false};
+  volatile bool strip_dma_ready_{false};
+  bool strip_worker_enabled_{false};
+  bool strip_frame_pending_{false};
+  bool strip_frame_repeat_{false};
+  uint32_t strip_worker_generation_{0};
+  std::vector<uint8_t> strip_pending_buf_;
+  std::vector<uint8_t> strip_worker_buf_;
   uint16_t strip_test_rate_hz_{0};
   uint16_t strip_test_output_hz_{0};
   std::vector<uint8_t> strip_test_frame_;
@@ -388,7 +398,7 @@ class SyncBox : public Component {
   volatile uint32_t frames_total_{0};
   volatile uint32_t frames_partial_{0};
   volatile uint32_t frames_dropped_{0};
-  uint32_t frames_out_{0};
+  volatile uint32_t frames_out_{0};
   void *spi_thread_{nullptr};
 
   bool spi_started_{false};
@@ -416,6 +426,7 @@ class SyncBox : public Component {
   uint32_t udp_smoothing_us_{100000};
   uint32_t source_transition_us_{250000};
   uint32_t next_output_us_{0}, last_output_us_{0};
+  uint32_t strip_output_period_us_{0};
   uint32_t strip_timer_tick_seen_{0};
   bool strip_timer_running_{false};
   bool raw_open_attempted_{false}, output_active_{false};
