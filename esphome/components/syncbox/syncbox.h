@@ -253,6 +253,7 @@ class SyncBox : public Component {
   // ---- runtime ----
   // Tryb ustawia efekt swiatla "Synchronizacja HDMI" (SyncBoxVideoEffect): start = MODE_VIDEO, stop = MODE_LIGHT.
   void set_mode(SyncBoxMode m);
+  void set_strip_test_rate(uint16_t hz) { this->strip_test_rate_hz_ = hz; }
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
@@ -280,7 +281,7 @@ class SyncBox : public Component {
 
   // wywolywane przez SyncBoxLight: rgb = R,G,B na piksel (po korekcji ESPHome);
   // light_on = stan wlaczenia swiatla, steruje zasilaniem tasmy (P24)
-  void transmit(const uint8_t *rgb, size_t num_leds, bool light_on);
+  void transmit(const uint8_t *rgb, size_t num_leds, bool light_on, bool update_satellites = true);
 
   // cialo watku SPI (publiczne tylko dla trampoliny C)
   void spi_task_();
@@ -293,6 +294,7 @@ class SyncBox : public Component {
   void render_hdmi_frame_(bool source_changed);
   void interpolate_hdmi_(uint32_t now_us);
   void render_output_();
+  void render_strip_test_(bool first);
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -319,6 +321,14 @@ class SyncBox : public Component {
   uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // 0 = bez okresowego odswiezania
   bool uart_ready_{false};
+  uint16_t strip_test_rate_hz_{0};
+  uint16_t strip_test_output_hz_{0};
+  std::vector<uint8_t> strip_test_frame_;
+  struct {
+    uint32_t first_us{0}, previous_us{0}, intervals{0};
+    uint32_t min_us{UINT32_MAX}, max_us{0};
+    bool reported{false};
+  } strip_test_timing_;
 
   // uklad tasmy
   uint8_t sides_[4]{7, 14, 7, 0};

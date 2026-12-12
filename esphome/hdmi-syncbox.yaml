@@ -649,6 +649,27 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
 
+select:
+  - platform: template
+    name: "Strip output test"
+    entity_category: diagnostic
+    icon: mdi:signal-variant
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 85
+    optimistic: true
+    restore_value: false
+    initial_option: "Off"
+    options:
+      - "Off"
+      - "240 Hz"
+      - "300 Hz"
+      - "400 Hz"
+    on_value:
+      - lambda: |-
+          constexpr uint16_t rates[] = {0, 240, 300, 400};
+          id(box).set_strip_test_rate(rates[i]);
+
 switch:
   - platform: template
     name: "Section log"

@@ -264,6 +264,12 @@ void SyncBox::render_output_() {
     return;
   }
 
+  const uint16_t test_rate = this->mode_ == MODE_LIGHT ? this->strip_test_rate_hz_ : 0;
+  if (test_rate != this->strip_test_output_hz_) {
+    this->strip_test_output_hz_ = test_rate;
+    this->output_active_ = false;
+  }
+
   const uint32_t now = micros();
   const bool first = !this->output_active_;
   if (first) {
@@ -274,8 +280,15 @@ void SyncBox::render_output_() {
     return;
 
   const bool dither = this->light_->get_dithering();
-  const uint32_t period = dither ? 4167U : 16667U;
+  uint32_t period = dither ? 4167U : 16667U;
+  if (test_rate != 0)
+    period = (1000000U + test_rate / 2) / test_rate;
   this->next_output_us_ += ((now - this->next_output_us_) / period + 1) * period;
+
+  if (test_rate != 0) {
+    this->render_strip_test_(first);
+    return;
+  }
 
   this->light_->set_subframes(dither);
 
@@ -299,6 +312,38 @@ void SyncBox::render_output_() {
       std::copy(color.begin(), color.end(), this->aux_levels_.begin() + i);
   }
   this->light_->push_video_f(this->aux_levels_.data(), this->seq_.size(), false);
+}
+
+void SyncBox::render_strip_test_(bool first) {
+  if (first) {
+    // Drop the normal output cache so leaving the test sends the light's color immediately.
+    this->light_->reset_precision();
+    this->strip_test_frame_.assign(this->seq_.size() * 3, 0);
+    for (size_t i = 0; i < this->strip_test_frame_.size(); i += 3)
+      this->strip_test_frame_[i] = 16;
+    this->strip_test_timing_ = {};
+  }
+  this->transmit(this->strip_test_frame_.data(), this->seq_.size(), true, false);
+
+  auto &timing = this->strip_test_timing_;
+  const uint32_t sent_us = this->last_tx_end_us_;
+  if (first) {
+    timing.first_us = sent_us;
+    timing.previous_us = sent_us;
+  } else if (!timing.reported) {
+    const uint32_t interval_us = sent_us - timing.previous_us;
+    timing.previous_us = sent_us;
+    timing.min_us = std::min(timing.min_us, interval_us);
+    timing.max_us = std::max(timing.max_us, interval_us);
+    timing.intervals++;
+    const uint32_t elapsed_us = sent_us - timing.first_us;
+    if (elapsed_us >= 3000000U) {
+      timing.reported = true;
+      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms",
+               static_cast<unsigned>(this->strip_test_output_hz_), timing.intervals * 1000000.0f / elapsed_us,
+               timing.min_us / 1000.0f, timing.max_us / 1000.0f);
+    }
+  }
 }
 
 void SyncBox::build_sequence_() {
@@ -338,7 +383,7 @@ void SyncBox::build_sequence_() {
 #endif
 }
 
-void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
+void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on, [[maybe_unused]] bool update_satellites) {
   if (!this->uart_ready_ || num_leds == 0)
     return;
   const size_t need = num_leds * 24;
@@ -382,7 +427,7 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
   if (!light_on) {
     this->sat_rgb_.clear();
     this->send_satellites_(rgb, num_leds, false, true);  // czern od razu
-  } else if (!this->satellites_.empty() && !this->sat_hold_) {
+  } else if (update_satellites && !this->satellites_.empty() && !this->sat_hold_) {
     // Cache the colors for UDP transmission at each receiver's own cadence.
     this->sat_rgb_.assign(rgb, rgb + num_leds * 3);
   }
