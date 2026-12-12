@@ -195,7 +195,7 @@ light:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 10
-    default_transition_length: 300ms
+    default_transition_length: 0s
     gamma_correct: 1.0
     restore_mode: RESTORE_DEFAULT_OFF
     resume_effect: true
@@ -292,6 +292,22 @@ text_sensor:
 # black level, and gray or colored screens for gamma and saturation.
 # Apply restored settings through on_value so the controls and device agree after reboot.
 number:
+  - platform: template
+    name: "Ambilight: Dither frequency"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 10
+    optimistic: true
+    restore_value: true
+    initial_value: 800
+    min_value: 300
+    max_value: 800
+    step: 25
+    unit_of_measurement: "Hz"
+    mode: slider
+    on_value:
+      - lambda: id(box).set_strip_dither_rate(static_cast<uint16_t>(x));
   - platform: template
     name: "Video: inner fill"
     entity_category: config
@@ -650,6 +666,18 @@ number:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
 
 switch:
+  - platform: template
+    name: "Manual light dithering"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 85
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: id(box).set_manual_dithering(true);
+    turn_off_action:
+      - lambda: id(box).set_manual_dithering(false);
   - platform: template
     name: "Section log"
     web_server:

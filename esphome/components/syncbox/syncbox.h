@@ -253,11 +253,16 @@ class SyncBox : public Component {
   // ---- runtime ----
   // Tryb ustawia efekt swiatla "Synchronizacja HDMI" (SyncBoxVideoEffect): start = MODE_VIDEO, stop = MODE_LIGHT.
   void set_mode(SyncBoxMode m);
+  void set_strip_dither_rate(uint16_t hz);
+  void set_manual_dithering(bool enabled) { this->manual_dithering_ = enabled; }
+  bool uses_strip_worker() const { return this->strip_worker_enabled_; }
+  bool uses_animation() const;
+  bool uses_output_dithering() const;
+  void queue_strip_levels(std::vector<uint16_t> &levels, bool force);
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
-  bool manages_output() const;
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
   const char *get_source() const;
   SyncBoxMode get_mode() const { return this->mode_; }
@@ -292,7 +297,19 @@ class SyncBox : public Component {
   bool update_source_();
   void render_hdmi_frame_(bool source_changed);
   void interpolate_hdmi_(uint32_t now_us);
-  void render_output_();
+  void render_output_(bool clock_changed);
+  bool update_strip_clock_();
+  void start_strip_timer_(uint32_t period_us);
+  void stop_strip_timer_();
+  bool strip_output_due_(uint32_t now, bool first);
+  void consume_strip_output_();
+  void publish_strip_colors_(const uint8_t *rgb, size_t num_leds, bool light_on);
+  void encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const;
+  void setup_strip_dma_();
+  bool write_strip_dma_(const uint8_t *frame, size_t bytes);
+  void write_strip_frame_(const uint8_t *frame, size_t bytes);
+  void strip_worker_loop_();
+  void cancel_strip_queue_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -316,9 +333,20 @@ class SyncBox : public Component {
   uint32_t reset_us_{300};
   std::vector<uint8_t> tx_buf_;
   uint32_t last_tx_end_us_{0};
-  uint32_t last_tx_ms_{0};
+  volatile uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // 0 = bez okresowego odswiezania
   bool uart_ready_{false};
+  volatile bool strip_dma_ready_{false};
+  bool strip_worker_enabled_{false};
+  bool strip_frame_pending_{false};
+  bool strip_frame_force_{false};
+  bool strip_colors_pending_{false};
+  uint32_t strip_worker_generation_{0};
+  std::vector<uint16_t> strip_pending_levels_;
+  std::vector<uint8_t> strip_sent_colors_;
+  std::vector<uint8_t> strip_report_colors_;
+  uint16_t strip_dither_rate_hz_{800};
+  bool manual_dithering_{false};
 
   // uklad tasmy
   uint8_t sides_[4]{7, 14, 7, 0};
@@ -372,7 +400,7 @@ class SyncBox : public Component {
   volatile uint32_t frames_total_{0};
   volatile uint32_t frames_partial_{0};
   volatile uint32_t frames_dropped_{0};
-  uint32_t frames_out_{0};
+  volatile uint32_t frames_out_{0};
   void *spi_thread_{nullptr};
 
   bool spi_started_{false};
@@ -400,6 +428,9 @@ class SyncBox : public Component {
   uint32_t udp_smoothing_us_{100000};
   uint32_t source_transition_us_{250000};
   uint32_t next_output_us_{0}, last_output_us_{0};
+  uint32_t strip_output_period_us_{0};
+  uint32_t strip_timer_tick_seen_{0};
+  bool strip_timer_running_{false};
   bool raw_open_attempted_{false}, output_active_{false};
   bool signal_{false};
   HdmiActivity hdmi_activity_;
@@ -407,6 +438,7 @@ class SyncBox : public Component {
   uint32_t last_stats_ms_{0};
   uint32_t stats_frames_in_{0};
   uint32_t stats_frames_out_{0};
+  uint32_t strip_stats_ms_{0};
   float video_fps_{0};
   float led_fps_{0};
   SyncBoxLight *light_{nullptr};
@@ -467,6 +499,10 @@ class SyncBoxLight : public light::AddressableLight {
   void set_parent(SyncBox *p) { this->parent_ = p; }
   void set_num_leds(uint16_t n) { this->num_leds_ = n; }
   void set_max_refresh_rate(uint32_t us) { this->max_refresh_rate_ = us; }
+  void set_correction(float red, float green, float blue, float white = 1.0f) {
+    AddressableLight::set_correction(red, green, blue, white);
+    this->animation_correction_ = {red, green, blue};
+  }
 
   bool is_on() const { return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on(); }
   bool is_requested_on() const { return this->state_parent_ != nullptr && this->state_parent_->remote_values.is_on(); }
@@ -481,6 +517,7 @@ class SyncBoxLight : public light::AddressableLight {
     const float scale = 255.0f * v.get_color_brightness();
     return {v.get_red() * scale, v.get_green() * scale, v.get_blue() * scale};
   }
+  void render_animation();
   // Jak wyzej, ale z kolorami ulamkowymi (0..255, R,G,B na sekcje). Czesc ulamkowa jest oddawana przez
   // przelaczanie sasiednich poziomow w kolejnych zapisach tasmy (dithering w czasie), dzieki czemu ciemne
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
@@ -494,8 +531,10 @@ class SyncBoxLight : public light::AddressableLight {
  protected:
   void write_precision_(bool force = true);
 
-  light::CorrectedBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}, &this->correction_};
+  light::RawBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}};
   std::vector<uint8_t> output_rgb_;
+  std::vector<uint16_t> strip_target_levels_;
+  std::array<float, 3> animation_correction_{1.0f, 1.0f, 1.0f};
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
