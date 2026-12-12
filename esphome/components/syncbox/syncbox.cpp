@@ -41,7 +41,6 @@ static constexpr size_t RAW_MAX_PIXELS = 480;
 static const uint8_t UART_BIT1 = 0x20;  // 6x LOW (923 ns) + 2x HIGH (308 ns)  -> po inwersji "1"
 static const uint8_t UART_BIT0 = 0x3E;  // 2x LOW (308 ns) + 6x HIGH (923 ns)  -> po inwersji "0"
 static const uint32_t UART_BAUD = 6500000;
-static constexpr uint32_t HDMI_INTERPOLATION_PERIOD_US = 16000U;
 static const uint8_t LUM_DARK = 30;
 // Rejestr statusu FIFO UART2 (BK7231N/BK7238): UART2_BASE_ADDR 0x0802200 + 4*2, bit 17 = TX FIFO pusty
 static const uint32_t UART2_FIFO_STATUS_REG = 0x00802208;
@@ -278,7 +277,7 @@ void SyncBox::render_output_() {
   const uint32_t period = dither ? 8333U : 16667U;
   this->next_output_us_ += ((now - this->next_output_us_) / period + 1) * period;
 
-  this->light_->set_dither_timing(dither, period);
+  this->light_->set_subframes(dither);
 
   const uint32_t elapsed = now - this->last_output_us_;
   this->last_output_us_ = now;
@@ -1166,8 +1165,7 @@ void SyncBox::render_hdmi_frame_(bool source_changed) {
     this->hdmi_interpolating_ = false;
     this->hdmi_to_ = this->hdmi_levels_;
     const bool twice = this->light_->get_dithering() && this->hdmi_frame_interval_us_ >= 8000U;
-    const uint32_t period = twice ? this->hdmi_frame_interval_us_ / 2 : this->hdmi_frame_interval_us_;
-    this->light_->set_dither_timing(twice, period);
+    this->light_->set_subframes(twice);
     this->light_->push_video_f(this->hdmi_levels_.data(), count);
     if (twice) {
       // Upstream spaces the two dither writes about half a frame apart.
@@ -1202,12 +1200,12 @@ void SyncBox::render_hdmi_frame_(bool source_changed) {
     this->hdmi_from_ = this->hdmi_to_;  // The light output handles the source crossfade.
   this->hdmi_interpolating_ = true;
   this->last_hdmi_write_us_ = 0;
-  this->light_->set_dither_timing(false, HDMI_INTERPOLATION_PERIOD_US);
+  this->light_->set_subframes(false);
   this->interpolate_hdmi_(this->last_hdmi_frame_us_);
 }
 
 void SyncBox::interpolate_hdmi_(uint32_t now_us) {
-  if (this->last_hdmi_write_us_ != 0 && now_us - this->last_hdmi_write_us_ < HDMI_INTERPOLATION_PERIOD_US)
+  if (this->last_hdmi_write_us_ != 0 && now_us - this->last_hdmi_write_us_ < 16000U)
     return;
 
   const uint32_t elapsed = now_us - this->last_hdmi_frame_us_;
@@ -1336,7 +1334,7 @@ void SyncBoxLight::setup() {
   const size_t channels = this->num_leds_ * 3;
   this->output_rgb_.assign(channels, 0);
   this->vid_f_.assign(channels, 0.0f);
-  this->dither_channels_.resize(channels);
+  this->dith_err_.assign(channels, 0.0f);
   this->rendered_.assign(channels, 0.0f);
   this->fade_from_.assign(channels, 0.0f);
 }
@@ -1387,10 +1385,7 @@ void SyncBoxLight::write_precision_(bool force) {
   const uint32_t now = micros();
   if (this->max_refresh_rate_ != 0 && now - this->last_refresh_ < this->max_refresh_rate_)
     return;
-  const float held_us = this->has_dither_sample_ ? static_cast<float>(now - this->last_refresh_) : 0.0f;
-  const float period_us = static_cast<float>(this->dither_period_us_);
   this->last_refresh_ = now;
-  this->has_dither_sample_ = this->dither_;
   const auto &state = this->state_parent_->current_values;
   // HDMI and UDP targets already include Video: brightness.
   const float manual_gain = this->parent_->uses_video_brightness() ? 1.0f : state.get_brightness();
@@ -1413,10 +1408,12 @@ void SyncBoxLight::write_precision_(bool force) {
     const float v = std::clamp(mixed * power_level, 0.0f, 255.0f);
     uint8_t level;
     if (this->dither_) {
-      const float quantized = floorf(v * quantization + 0.5f) / quantization;
-      level = this->dither_channels_[i].next(quantized, held_us, period_us);
+      const float acc = floorf(v * quantization + 0.5f) / quantization + this->dith_err_[i];
+      const int output = std::clamp(static_cast<int>(floorf(acc + 0.5f)), 0, 255);
+      this->dith_err_[i] = acc - output;
+      level = static_cast<uint8_t>(output);
     } else {
-      this->dither_channels_[i] = TimedDither{};
+      this->dith_err_[i] = 0.0f;
       level = static_cast<uint8_t>(v + 0.5f);
     }
     changed |= this->output_rgb_[i] != level;
@@ -1439,8 +1436,7 @@ void SyncBoxLight::push_video_f(const float *rgb, size_t n, bool repeat) {
 void SyncBoxLight::reset_precision() {
   this->video_f_ = false;
   this->fade_duration_us_ = 0;
-  this->has_dither_sample_ = false;
-  std::fill(this->dither_channels_.begin(), this->dither_channels_.end(), TimedDither{});
+  std::fill(this->dith_err_.begin(), this->dith_err_.end(), 0.0f);
 }
 
 void SyncBoxLight::begin_source_transition(uint32_t duration_us) {

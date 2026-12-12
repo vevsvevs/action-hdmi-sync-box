@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "input_activity.h"
-#include "timed_dither.h"
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -486,10 +485,7 @@ class SyncBoxLight : public light::AddressableLight {
   // przelaczanie sasiednich poziomow w kolejnych zapisach tasmy (dithering w czasie), dzieki czemu ciemne
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
   void push_video_f(const float *rgb, size_t n, bool repeat = true);
-  void set_dither_timing(bool subframes, uint32_t period_us) {
-    this->subframes_ = subframes;
-    this->dither_period_us_ = period_us;
-  }
+  void set_subframes(bool enabled) { this->subframes_ = enabled; }
   void set_dithering(bool on) { this->dither_ = on; }
   bool get_dithering() const { return this->dither_; }
   // Ponowne wyslanie aktualnego bufora (okresowe odswiezanie tasmy).
@@ -511,9 +507,7 @@ class SyncBoxLight : public light::AddressableLight {
   std::vector<float> rendered_;
   std::vector<float> fade_from_;
   uint32_t fade_start_us_{0}, fade_duration_us_{0};
-  uint32_t dither_period_us_{8333U};
-  bool has_dither_sample_{false};
-  std::vector<TimedDither> dither_channels_;
+  std::vector<float> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
 };
 
 // Efekt swiatla "Synchronizacja HDMI": dopoki jest aktywny, kolory sekcji pochodza z obrazu.
