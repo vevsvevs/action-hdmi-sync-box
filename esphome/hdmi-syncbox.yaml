@@ -649,9 +649,8 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_RIGHT, (uint8_t) x);
 
-select:
   - platform: template
-    name: "Strip output test"
+    name: "Dither output rate"
     entity_category: diagnostic
     icon: mdi:signal-variant
     web_server:
@@ -659,20 +658,14 @@ select:
       sorting_weight: 85
     optimistic: true
     restore_value: false
-    initial_option: "Off"
-    options:
-      - "Off"
-      - "240 Hz"
-      - "300 Hz"
-      - "400 Hz"
-      - "500 Hz"
-      - "600 Hz"
-      - "700 Hz"
-      - "800 Hz"
+    initial_value: 400
+    min_value: 400
+    max_value: 800
+    step: 25
+    unit_of_measurement: "Hz"
+    mode: slider
     on_value:
-      - lambda: |-
-          constexpr uint16_t rates[] = {0, 240, 300, 400, 500, 600, 700, 800};
-          id(box).set_strip_test_rate(rates[i]);
+      - lambda: id(box).set_strip_dither_rate(static_cast<uint16_t>(x));
 
 switch:
   - platform: template

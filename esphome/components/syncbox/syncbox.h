@@ -253,7 +253,9 @@ class SyncBox : public Component {
   // ---- runtime ----
   // Tryb ustawia efekt swiatla "Synchronizacja HDMI" (SyncBoxVideoEffect): start = MODE_VIDEO, stop = MODE_LIGHT.
   void set_mode(SyncBoxMode m);
-  void set_strip_test_rate(uint16_t hz) { this->strip_test_rate_hz_ = hz; }
+  void set_strip_dither_rate(uint16_t hz);
+  bool uses_strip_worker() const { return this->strip_worker_enabled_; }
+  void queue_strip_levels(std::vector<uint16_t> &levels, bool force);
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
@@ -281,7 +283,7 @@ class SyncBox : public Component {
 
   // wywolywane przez SyncBoxLight: rgb = R,G,B na piksel (po korekcji ESPHome);
   // light_on = stan wlaczenia swiatla, steruje zasilaniem tasmy (P24)
-  void transmit(const uint8_t *rgb, size_t num_leds, bool light_on, bool update_satellites = true);
+  void transmit(const uint8_t *rgb, size_t num_leds, bool light_on);
 
   // cialo watku SPI (publiczne tylko dla trampoliny C)
   void spi_task_();
@@ -297,8 +299,10 @@ class SyncBox : public Component {
   void start_strip_timer_(uint32_t period_us);
   void stop_strip_timer_();
   bool strip_output_due_(uint32_t now, uint32_t period_us, bool first);
-  void render_strip_test_(bool first);
-  void record_strip_test_frame_(uint32_t sent_us);
+  void consume_strip_output_();
+  void report_strip_rate_(bool worker, uint32_t worker_steps);
+  void publish_strip_colors_(const uint8_t *rgb, size_t num_leds, bool light_on);
+  void encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const;
   void setup_strip_dma_();
   bool write_strip_dma_(const uint8_t *frame, size_t bytes);
   void write_strip_frame_(const uint8_t *frame, size_t bytes);
@@ -333,18 +337,17 @@ class SyncBox : public Component {
   volatile bool strip_dma_ready_{false};
   bool strip_worker_enabled_{false};
   bool strip_frame_pending_{false};
-  bool strip_frame_repeat_{false};
+  bool strip_frame_force_{false};
+  bool strip_colors_pending_{false};
   uint32_t strip_worker_generation_{0};
-  std::vector<uint8_t> strip_pending_buf_;
-  std::vector<uint8_t> strip_worker_buf_;
-  uint16_t strip_test_rate_hz_{0};
-  uint16_t strip_test_output_hz_{0};
-  std::vector<uint8_t> strip_test_frame_;
-  struct {
-    uint32_t first_us{0}, previous_us{0}, intervals{0};
-    uint32_t min_us{UINT32_MAX}, max_us{0};
-    bool reported{false};
-  } strip_test_timing_;
+  std::vector<uint16_t> strip_pending_levels_;
+  std::vector<uint8_t> strip_sent_colors_;
+  std::vector<uint8_t> strip_report_colors_;
+  uint16_t strip_dither_rate_hz_{400};
+  volatile uint32_t strip_worker_steps_{0};
+  uint32_t strip_main_steps_{0};
+  uint32_t strip_rate_log_ms_{0}, strip_rate_log_steps_{0}, strip_rate_log_frames_{0};
+  bool strip_rate_log_pending_{true};
 
   // uklad tasmy
   uint8_t sides_[4]{7, 14, 7, 0};
@@ -525,6 +528,7 @@ class SyncBoxLight : public light::AddressableLight {
 
   light::CorrectedBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}, &this->correction_};
   std::vector<uint8_t> output_rgb_;
+  std::vector<uint16_t> strip_target_levels_;
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
