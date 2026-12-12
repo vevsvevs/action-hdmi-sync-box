@@ -348,7 +348,7 @@ void SyncBox::render_output_() {
   const uint32_t now = micros();
   const bool first = !this->output_active_;
   const bool dither = this->light_->get_dithering();
-  uint32_t period = dither ? 4167U : 16667U;
+  uint32_t period = dither ? 2500U : 16667U;
   if (test_rate != 0)
     period = (1000000U + test_rate / 2) / test_rate;
   if (!this->strip_output_due_(now, period, first))
