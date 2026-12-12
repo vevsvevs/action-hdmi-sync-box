@@ -16,6 +16,10 @@
 extern "C" {
 #include "rtos_pub.h"
 #include "arm_arch.h"
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+#include "bk_timer.h"
+#include "bk_timer_pub.h"
+#endif
 #ifdef SYNCBOX_VIDEO
 #include "spi_pub.h"
 // Prototypy jawnie: w nagłówku SDK są pod #if CFG_USE_SPI_DMA_SLAVE.
@@ -45,6 +49,20 @@ static const uint8_t LUM_DARK = 30;
 // Rejestr statusu FIFO UART2 (BK7231N/BK7238): UART2_BASE_ADDR 0x0802200 + 4*2, bit 17 = TX FIFO pusty
 static const uint32_t UART2_FIFO_STATUS_REG = 0x00802208;
 static const uint32_t UART_TX_FIFO_EMPTY_BIT = (1u << 17);
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+// Timer 0 serves the RTOS clock and timer 2 is reserved for SDK calibration.
+// Timer 1 is available on this build with BLE disabled.
+static constexpr uint32_t STRIP_TIMER_CHANNEL = BKTIMER1;
+static volatile uint32_t strip_timer_ticks = 0;
+
+static void strip_timer_tick(UINT8) {
+  strip_timer_ticks = strip_timer_ticks + 1U;
+  BaseType_t higher_priority_task_woken = pdFALSE;
+  App.wake_loop_isrsafe(&higher_priority_task_woken);
+  if (higher_priority_task_woken != pdFALSE)
+    ::vTaskSwitchContext();
+}
+#endif
 // Czarne pasy. Pas to wiersz / kolumna, w ktorej KAZDA komorka jest czarna (najjasniejsza skladowa ponizej LUM_BAR);
 // wczesniej liczyla sie srednia jasnosc ponizej 30, wiec ciemna scena albo ciemny pulpit zwijaly kadr do jasnego
 // fragmentu na srodku i cala tasma pokazywala jego kolor.
@@ -250,6 +268,8 @@ bool SyncBox::update_source_() {
     return false;
 
   this->source_ = next;
+  if (next == AmbilightSource::HDMI)
+    this->stop_strip_timer_();
   this->cancel_timeout("dith2");
   this->hdmi_interpolating_ = false;
   this->output_active_ = false;
@@ -258,8 +278,63 @@ bool SyncBox::update_source_() {
   return true;
 }
 
+void SyncBox::start_strip_timer_(uint32_t period_us) {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+  const InterruptLock lock;
+  // Preserve the prescaler shared with the RTOS timer and leave an occupied channel alone.
+  constexpr uint32_t busy_or_prescaled =
+      (1U << STRIP_TIMER_CHANNEL) | (TIMERCTLA_CLKDIV_MASK << TIMERCTLA_CLKDIV_POSI);
+  if ((REG_READ(TIMER0_2_CTL) & busy_or_prescaled) != 0)
+    return;
+  timer_param_t config{};
+  config.channel = STRIP_TIMER_CHANNEL;
+  config.div = 1;
+  config.period = period_us;
+  config.t_Int_Handler = strip_timer_tick;
+  this->strip_timer_running_ = bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) == BK_TIMER_SUCCESS;
+  if (this->strip_timer_running_) {
+    uint32_t channel = STRIP_TIMER_CHANNEL;
+    bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel);
+  }
+#else
+  (void) period_us;
+#endif
+}
+
+void SyncBox::stop_strip_timer_() {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+  if (this->strip_timer_running_) {
+    uint32_t channel = STRIP_TIMER_CHANNEL;
+    bk_timer_ctrl(CMD_TIMER_UNIT_DISABLE, &channel);
+    this->strip_timer_running_ = false;
+  }
+#endif
+}
+
+bool SyncBox::strip_output_due_(uint32_t now, uint32_t period_us, bool first) {
+  if (first) {
+    this->stop_strip_timer_();
+    this->start_strip_timer_(period_us);
+    this->next_output_us_ = now;
+  }
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
+  if (this->strip_timer_running_) {
+    const uint32_t tick = strip_timer_ticks;
+    const bool due = first || tick != this->strip_timer_tick_seen_;
+    // A delayed loop uses the newest tick once, without replaying missed writes.
+    this->strip_timer_tick_seen_ = tick;
+    return due;
+  }
+#endif
+  if (static_cast<int32_t>(now - this->next_output_us_) < 0)
+    return false;
+  this->next_output_us_ += ((now - this->next_output_us_) / period_us + 1) * period_us;
+  return true;
+}
+
 void SyncBox::render_output_() {
   if (!this->manages_output() || !this->light_->is_on()) {
+    this->stop_strip_timer_();
     this->output_active_ = false;
     return;
   }
@@ -272,18 +347,13 @@ void SyncBox::render_output_() {
 
   const uint32_t now = micros();
   const bool first = !this->output_active_;
-  if (first) {
-    this->output_active_ = true;
-    this->next_output_us_ = now;
-  }
-  if (static_cast<int32_t>(now - this->next_output_us_) < 0)
-    return;
-
   const bool dither = this->light_->get_dithering();
   uint32_t period = dither ? 4167U : 16667U;
   if (test_rate != 0)
     period = (1000000U + test_rate / 2) / test_rate;
-  this->next_output_us_ += ((now - this->next_output_us_) / period + 1) * period;
+  if (!this->strip_output_due_(now, period, first))
+    return;
+  this->output_active_ = true;
 
   if (test_rate != 0) {
     this->render_strip_test_(first);
@@ -339,9 +409,10 @@ void SyncBox::render_strip_test_(bool first) {
     const uint32_t elapsed_us = sent_us - timing.first_us;
     if (elapsed_us >= 3000000U) {
       timing.reported = true;
-      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms",
+      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms, clock %s",
                static_cast<unsigned>(this->strip_test_output_hz_), timing.intervals * 1000000.0f / elapsed_us,
-               timing.min_us / 1000.0f, timing.max_us / 1000.0f);
+               timing.min_us / 1000.0f, timing.max_us / 1000.0f,
+               this->strip_timer_running_ ? "hardware timer" : "main loop");
     }
   }
 }

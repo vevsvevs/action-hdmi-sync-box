@@ -294,6 +294,9 @@ class SyncBox : public Component {
   void render_hdmi_frame_(bool source_changed);
   void interpolate_hdmi_(uint32_t now_us);
   void render_output_();
+  void start_strip_timer_(uint32_t period_us);
+  void stop_strip_timer_();
+  bool strip_output_due_(uint32_t now, uint32_t period_us, bool first);
   void render_strip_test_(bool first);
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -410,6 +413,8 @@ class SyncBox : public Component {
   uint32_t udp_smoothing_us_{100000};
   uint32_t source_transition_us_{250000};
   uint32_t next_output_us_{0}, last_output_us_{0};
+  uint32_t strip_timer_tick_seen_{0};
+  bool strip_timer_running_{false};
   bool raw_open_attempted_{false}, output_active_{false};
   bool signal_{false};
   HdmiActivity hdmi_activity_;
