@@ -298,6 +298,8 @@ class SyncBox : public Component {
   void stop_strip_timer_();
   bool strip_output_due_(uint32_t now, uint32_t period_us, bool first);
   void render_strip_test_(bool first);
+  void setup_strip_dma_();
+  bool write_strip_dma_(size_t bytes);
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
@@ -324,6 +326,7 @@ class SyncBox : public Component {
   uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // 0 = bez okresowego odswiezania
   bool uart_ready_{false};
+  bool strip_dma_ready_{false};
   uint16_t strip_test_rate_hz_{0};
   uint16_t strip_test_output_hz_{0};
   std::vector<uint8_t> strip_test_frame_;

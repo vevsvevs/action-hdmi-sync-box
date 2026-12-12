@@ -16,6 +16,11 @@
 extern "C" {
 #include "rtos_pub.h"
 #include "arm_arch.h"
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+#include "general_dma.h"
+#include "general_dma_pub.h"
+#include "semphr.h"
+#endif
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
 #include "bk_timer.h"
 #include "bk_timer_pub.h"
@@ -49,6 +54,25 @@ static const uint8_t LUM_DARK = 30;
 // Rejestr statusu FIFO UART2 (BK7231N/BK7238): UART2_BASE_ADDR 0x0802200 + 4*2, bit 17 = TX FIFO pusty
 static const uint32_t UART2_FIFO_STATUS_REG = 0x00802208;
 static const uint32_t UART_TX_FIFO_EMPTY_BIT = (1u << 17);
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+// The SDK uses GDMA 0 for memcpy and the SPI slave uses GDMA 1 and 3.
+static constexpr uint32_t STRIP_DMA_CHANNEL = GDMA_CHANNEL_4;
+static constexpr uint32_t UART2_FIFO_PORT_REG = 0x0080220C;
+static StaticSemaphore_t strip_dma_done_storage;
+static SemaphoreHandle_t strip_dma_done = nullptr;
+
+static void strip_dma_finished(UINT32) {
+  BaseType_t higher_priority_task_woken = pdFALSE;
+  xSemaphoreGiveFromISR(strip_dma_done, &higher_priority_task_woken);
+  if (higher_priority_task_woken != pdFALSE)
+    ::vTaskSwitchContext();
+}
+#endif
+
+static void wait_strip_uart_fifo() {
+  while ((REG_READ(UART2_FIFO_STATUS_REG) & UART_TX_FIFO_EMPTY_BIT) == 0) {
+  }
+}
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
 // Timer 0 serves the RTOS clock and timer 2 is reserved for SDK calibration.
 // Timer 1 is available on this build with BLE disabled.
@@ -89,6 +113,7 @@ void SyncBox::setup() {
   this->set_enable(true);
 
   Serial2.begin(UART_BAUD, SERIAL_6N1);
+  this->setup_strip_dma_();
   this->uart_ready_ = true;
   this->last_tx_end_us_ = micros();
 
@@ -163,6 +188,7 @@ void SyncBox::dump_config() {
   ESP_LOGCONFIG(TAG, "  HDMI smoothing %.2f, interpolation %s; UDP smoothing %u ms",
                 this->hdmi_smoothing_, YESNO(this->hdmi_interpolation_),
                 (unsigned) (this->udp_smoothing_us_ / 1000));
+  ESP_LOGCONFIG(TAG, "  Strip transport: %s", this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
   ESP_LOGCONFIG(TAG,
                 "  Strip refresh every %u ms\n"
@@ -409,10 +435,11 @@ void SyncBox::render_strip_test_(bool first) {
     const uint32_t elapsed_us = sent_us - timing.first_us;
     if (elapsed_us >= 3000000U) {
       timing.reported = true;
-      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms, clock %s",
+      ESP_LOGI(TAG, "Strip test: requested %u Hz, measured %.1f Hz, intervals %.2f-%.2f ms, clock %s, TX %s",
                static_cast<unsigned>(this->strip_test_output_hz_), timing.intervals * 1000000.0f / elapsed_us,
                timing.min_us / 1000.0f, timing.max_us / 1000.0f,
-               this->strip_timer_running_ ? "hardware timer" : "main loop");
+               this->strip_timer_running_ ? "hardware timer" : "main loop",
+               this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
     }
   }
 }
@@ -454,6 +481,74 @@ void SyncBox::build_sequence_() {
 #endif
 }
 
+void SyncBox::setup_strip_dma_() {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+  if ((REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) != 0) {
+    ESP_LOGW(TAG, "Strip DMA channel is busy; using CPU transmission");
+    return;
+  }
+  strip_dma_done = xSemaphoreCreateBinaryStatic(&strip_dma_done_storage);
+  GDMACFG_TPYES_ST config{};
+  config.channel = STRIP_DMA_CHANNEL;
+  // The encoded frame is word-aligned, with four UART symbols per source word.
+  config.srcdat_width = 32;
+  config.dstdat_width = 8;
+  config.srcptr_incr = 1;
+  config.dst_start_addr = reinterpret_cast<void *>(UART2_FIFO_PORT_REG);
+  config.src_module = GDMA_X_SRC_DTCM_RD_REQ;
+  config.dst_module = GDMA_X_DST_UART2_TX_REQ;
+  config.fin_handler = strip_dma_finished;
+  gdma_ctrl(CMD_GDMA_CFG_TYPE4, &config);
+
+  GDMA_CFG_ST channel{};
+  channel.channel = STRIP_DMA_CHANNEL;
+  gdma_ctrl(CMD_GDMA_CFG_WORK_MODE, &channel);
+  gdma_ctrl(CMD_GDMA_CFG_SRCADDR_LOOP, &channel);
+  this->strip_dma_ready_ = true;
+#endif
+}
+
+bool SyncBox::write_strip_dma_(size_t bytes) {
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+  if (!this->strip_dma_ready_)
+    return false;
+
+  GDMA_CFG_ST channel{};
+  channel.channel = STRIP_DMA_CHANNEL;
+  xSemaphoreTake(strip_dma_done, 0);
+  gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
+  channel.param = reinterpret_cast<uintptr_t>(this->tx_buf_.data());
+  gdma_ctrl(CMD_GDMA_SET_SRC_START_ADDR, &channel);
+  channel.param = bytes;
+  gdma_ctrl(CMD_GDMA_SET_TRANS_LENGTH, &channel);
+  channel.param = 1;
+  gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
+
+  // Keep the frame buffer and power state valid until DMA has fed the UART.
+  // The main task sleeps here; interrupts and the other tasks can keep running.
+  const uint32_t wire_ms = (bytes * 8000U + UART_BAUD - 1) / UART_BAUD;
+  if (xSemaphoreTake(strip_dma_done, pdMS_TO_TICKS(wire_ms + 6U)) == pdTRUE)
+    return true;
+
+  const bool transferred = (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) == 0;
+  channel.param = 0;
+  gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
+  gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
+  gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
+  this->strip_dma_ready_ = false;
+  ESP_LOGW(TAG, "Strip DMA completion timed out; using CPU transmission");
+  if (transferred)
+    return true;
+
+  // A partial frame must end with a complete latch gap before the CPU retries it.
+  wait_strip_uart_fifo();
+  delayMicroseconds(this->reset_us_ + 3);
+#else
+  (void) bytes;
+#endif
+  return false;
+}
+
 void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on, [[maybe_unused]] bool update_satellites) {
   if (!this->uart_ready_ || num_leds == 0)
     return;
@@ -482,11 +577,12 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on, [[may
   if (since < this->reset_us_)
     delayMicroseconds(this->reset_us_ - since);
 
-  {
+  if (this->write_strip_dma_(k)) {
+    wait_strip_uart_fifo();
+  } else {
     InterruptLock lock;  // ~0,8 ms dla 28 sekcji; bez dziur w strumieniu
     Serial2.write(this->tx_buf_.data(), k);
-    while ((REG_READ(UART2_FIFO_STATUS_REG) & UART_TX_FIFO_EMPTY_BIT) == 0) {
-    }
+    wait_strip_uart_fifo();
   }
   delayMicroseconds(3);  // ostatni bajt w rejestrze przesuwnym
   this->last_tx_end_us_ = micros();
