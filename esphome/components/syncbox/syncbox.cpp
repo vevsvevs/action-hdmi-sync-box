@@ -274,7 +274,7 @@ void SyncBox::render_output_() {
     return;
 
   const bool dither = this->light_->get_dithering();
-  const uint32_t period = dither ? 8333U : 16667U;
+  const uint32_t period = dither ? 4167U : 16667U;
   this->next_output_us_ += ((now - this->next_output_us_) / period + 1) * period;
 
   this->light_->set_subframes(dither);
