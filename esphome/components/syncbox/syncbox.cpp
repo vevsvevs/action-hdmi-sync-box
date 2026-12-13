@@ -797,8 +797,8 @@ void SyncBox::loop() {
       this->light_->refresh();
     else if (this->hdmi_interpolation_ && this->hdmi_interpolating_)
       this->interpolate_hdmi_(micros());
-    else
-      this->light_->refresh_source_transition();
+    // Power fades must advance between HDMI frames, including during interpolation.
+    this->light_->refresh_transition();
   }
   if (received_hdmi_frame)
     this->log_stats_();
@@ -1742,6 +1742,34 @@ std::unique_ptr<light::LightTransformer> SyncBoxLight::create_default_transition
 void SyncBoxLight::setup_state(light::LightState *state) {
   AddressableLight::setup_state(state);
   this->manual_transition_ms_ = state->get_default_transition_length();
+  state->add_remote_values_listener(this);
+}
+
+void SyncBoxLight::on_light_remote_values_update() {
+  auto &light = *this->state_parent_;
+  if (!light.remote_values.is_on()) {
+    // ESPHome has already stopped the effect. Fade its last visible frame.
+    if (!this->was_off_ && this->selected_effect_ != 0 && this->video_f_)
+      this->start_fade_(Fade::POWER_OFF, this->manual_transition_ms_ * 1000U);
+    this->expected_on_ = light.remote_values;
+    this->expected_on_.set_state(true);
+    this->was_off_ = true;
+    return;
+  }
+
+  if (this->was_off_) {
+    this->was_off_ = false;
+    // HA sends color_mode even on a simple ON. ESPHome only resumes a bare ON.
+    if (this->resume_effect_ && this->selected_effect_ != 0 && light.get_current_effect_index() == 0 &&
+        light.remote_values == this->expected_on_) {
+      light.make_call().set_effect(this->selected_effect_).set_publish(false).set_save(false).perform();
+    }
+    // Starting an effect cancels ESPHome's transition. Blend the actual frames
+    // so the same power curve applies to HDMI, UDP and addressable effects.
+    if (light.get_current_effect_index() != 0 || this->fade_ == Fade::POWER_OFF)
+      this->start_fade_(Fade::POWER_ON, this->manual_transition_ms_ * 1000U);
+  }
+  this->selected_effect_ = light.get_current_effect_index();
 }
 
 void SyncBoxLight::update_state(light::LightState *state) {
@@ -1761,16 +1789,19 @@ void SyncBoxLight::write_state(light::LightState *state) {
   if (this->parent_ == nullptr || this->strip_colors_.color_data == nullptr || state == nullptr)
     return;
   if (!state->current_values.is_on()) {
-    if (state->is_transitioning() && state->remote_values.is_on())
-      return;
-    this->reset_precision();
-    std::fill(this->vid_f_.begin(), this->vid_f_.end(), 0.0f);
-    std::fill(this->output_rgb_.begin(), this->output_rgb_.end(), 0);
-    this->parent_->transmit(this->output_rgb_.data(), this->num_leds_, false);
+    if (this->fade_ != Fade::POWER_OFF && !state->remote_values.is_on() && this->parent_->is_enabled())
+      this->turn_off_strip_();
     return;
   }
   if (this->parent_->uses_animation())
     this->mark_shown_();
+}
+
+void SyncBoxLight::turn_off_strip_() {
+  this->reset_precision();
+  std::fill(this->vid_f_.begin(), this->vid_f_.end(), 0.0f);
+  std::fill(this->output_rgb_.begin(), this->output_rgb_.end(), 0);
+  this->parent_->transmit(this->output_rgb_.data(), this->num_leds_, false);
 }
 
 void SyncBoxLight::render_animation() {
@@ -1780,7 +1811,8 @@ void SyncBoxLight::render_animation() {
     this->vid_f_[i] = this->strip_colors_.color_data[i] * this->animation_correction_[i % 3];
   const bool first = !this->video_f_;
   this->video_f_ = true;
-  this->fade_duration_us_ = 0;
+  if (this->fade_ == Fade::SOURCE)
+    this->fade_ = Fade::NONE;
   this->write_precision_(first);
 }
 
@@ -1802,22 +1834,29 @@ void SyncBoxLight::write_precision_(bool force) {
   if (use_worker)
     this->strip_target_levels_.resize(this->vid_f_.size());
   float blend = 1.0f;
-  if (this->fade_duration_us_ != 0) {
+  if (this->fade_ != Fade::NONE) {
     const uint32_t elapsed = now - this->fade_start_us_;
-    if (elapsed < this->fade_duration_us_)
+    if (elapsed < this->fade_duration_us_) {
       blend = static_cast<float>(elapsed) / this->fade_duration_us_;
-    else
-      this->fade_duration_us_ = 0;
+      if (this->power_fading_()) {
+        // Same smoothstep curve as ESPHome's LightTransformer.
+        blend = blend * blend * blend * (blend * (blend * 6.0f - 15.0f) + 10.0f);
+      }
+    } else if (this->fade_ == Fade::POWER_OFF) {
+      this->turn_off_strip_();
+      return;
+    } else {
+      this->fade_ = Fade::NONE;
+    }
   }
+  const bool fading_off = this->fade_ == Fade::POWER_OFF;
   bool changed = false;
   for (size_t i = 0; i < this->vid_f_.size(); ++i) {
-    // Blend brightness-scaled colors so a source switch starts at the old visible level.
-    const float target = this->vid_f_[i] * manual_gain;
-    const float mixed = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend : target;
-    this->rendered_[i] = mixed;
-    float v = std::clamp(mixed * power_level, 0.0f, 255.0f);
+    float target = fading_off ? 0.0f : std::clamp(this->vid_f_[i] * manual_gain * power_level, 0.0f, 255.0f);
     if (animation)
-      v = 255.0f * this->state_parent_->gamma_correct_lut(v / 255.0f);
+      target = 255.0f * this->state_parent_->gamma_correct_lut(target / 255.0f);
+    const float v = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend : target;
+    this->rendered_[i] = v;
     if (use_worker) {
       this->strip_target_levels_[i] = static_cast<uint16_t>(floorf(v * quantization + 0.5f) * (4.0f / quantization));
       continue;
@@ -1853,22 +1892,38 @@ void SyncBoxLight::push_video_f(const float *rgb, size_t n, bool repeat) {
 
 void SyncBoxLight::reset_precision() {
   this->video_f_ = false;
-  this->fade_duration_us_ = 0;
+  this->fade_ = Fade::NONE;
   std::fill(this->dith_err_.begin(), this->dith_err_.end(), 0.0f);
 }
 
 void SyncBoxLight::begin_source_transition(uint32_t duration_us) {
-  if (!this->video_f_ || duration_us == 0) {
-    this->fade_duration_us_ = 0;
+  if (this->fade_ == Fade::POWER_OFF)
+    return;
+  if (this->fade_ == Fade::POWER_ON) {
+    // UDP can take over from HDMI or standby partway through power-up.
+    // Continue from the visible colors without extending the power transition.
+    const uint32_t elapsed = micros() - this->fade_start_us_;
+    if (this->video_f_ && elapsed < this->fade_duration_us_)
+      this->start_fade_(Fade::POWER_ON, this->fade_duration_us_ - elapsed);
     return;
   }
-  std::copy(this->rendered_.begin(), this->rendered_.end(), this->fade_from_.begin());
+  this->start_fade_(Fade::SOURCE, this->video_f_ ? duration_us : 0U);
+}
+
+void SyncBoxLight::start_fade_(Fade fade, uint32_t duration_us) {
+  this->fade_ = duration_us == 0 ? Fade::NONE : fade;
+  if (duration_us == 0)
+    return;
+  if (this->video_f_)
+    this->fade_from_ = this->rendered_;
+  else
+    std::fill(this->fade_from_.begin(), this->fade_from_.end(), 0.0f);
   this->fade_start_us_ = micros();
   this->fade_duration_us_ = duration_us;
 }
 
-void SyncBoxLight::refresh_source_transition() {
-  if (this->fade_duration_us_ != 0 && micros() - this->last_refresh_ >= 16000U)
+void SyncBoxLight::refresh_transition() {
+  if (this->fade_ != Fade::NONE && micros() - this->last_refresh_ >= (this->power_fading_() ? 1000U : 16000U))
     this->write_precision_(false);
 }
 

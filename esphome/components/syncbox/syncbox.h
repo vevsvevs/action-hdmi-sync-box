@@ -479,10 +479,11 @@ class SyncBox : public Component {
 #endif
 };
 
-class SyncBoxLight : public light::AddressableLight {
+class SyncBoxLight : public light::AddressableLight, public light::LightRemoteValuesListener {
  public:
   void setup() override;
   void setup_state(light::LightState *state) override;
+  void on_light_remote_values_update() override;
   void update_state(light::LightState *state) override;
   void write_state(light::LightState *state) override;
   std::unique_ptr<light::LightTransformer> create_default_transition() override;
@@ -498,6 +499,7 @@ class SyncBoxLight : public light::AddressableLight {
   void clear_effect_data() override { this->strip_colors_.clear_effect_data(this->num_leds_); }
 
   void set_parent(SyncBox *p) { this->parent_ = p; }
+  void set_resume_effect(bool enabled) { this->resume_effect_ = enabled; }
   void set_num_leds(uint16_t n) { this->num_leds_ = n; }
   void set_max_refresh_rate(uint32_t us) { this->max_refresh_rate_ = us; }
   void set_correction(float red, float green, float blue, float white = 1.0f) {
@@ -505,14 +507,20 @@ class SyncBoxLight : public light::AddressableLight {
     this->animation_correction_ = {red, green, blue};
   }
 
-  bool is_on() const { return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on(); }
-  bool is_transitioning() const { return this->state_parent_ != nullptr && this->state_parent_->is_transitioning(); }
+  bool is_on() const {
+    if (this->was_off_ && this->selected_effect_ != 0)
+      return this->fade_ == Fade::POWER_OFF;
+    return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on();
+  }
+  bool is_transitioning() const {
+    return this->power_fading_() || (this->state_parent_ != nullptr && this->state_parent_->is_transitioning());
+  }
   void update_transition_default();
   bool is_requested_on() const { return this->state_parent_ != nullptr && this->state_parent_->remote_values.is_on(); }
   // Wpisuje kolory wideo do bufora (z korekcja i jasnoscia swiatla) i planuje wyslanie.
   void reset_precision();
   void begin_source_transition(uint32_t duration_us);
-  void refresh_source_transition();
+  void refresh_transition();
   std::array<float, 3> normal_color() const {
     if (this->state_parent_ == nullptr)
       return {};
@@ -532,6 +540,10 @@ class SyncBoxLight : public light::AddressableLight {
   void refresh();
 
  protected:
+  enum class Fade : uint8_t { NONE, SOURCE, POWER_ON, POWER_OFF };
+  bool power_fading_() const { return this->fade_ == Fade::POWER_ON || this->fade_ == Fade::POWER_OFF; }
+  void start_fade_(Fade fade, uint32_t duration_us);
+  void turn_off_strip_();
   void write_precision_(bool force = true);
 
   light::RawBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}};
@@ -542,6 +554,10 @@ class SyncBoxLight : public light::AddressableLight {
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
   uint32_t manual_transition_ms_{0};
+  bool resume_effect_{false};
+  bool was_off_{true};
+  uint32_t selected_effect_{0};
+  light::LightColorValues expected_on_;
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
   bool subframes_{false};
@@ -549,6 +565,7 @@ class SyncBoxLight : public light::AddressableLight {
   std::vector<float> vid_f_;       // kolory wideo przed zaokragleniem
   std::vector<float> rendered_;
   std::vector<float> fade_from_;
+  Fade fade_{Fade::NONE};
   uint32_t fade_start_us_{0}, fade_duration_us_{0};
   std::vector<float> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
 };

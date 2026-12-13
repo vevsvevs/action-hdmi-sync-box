@@ -29,6 +29,7 @@ async def to_code(config):
     hub = await cg.get_variable(config[CONF_SYNCBOX_ID])
     cg.add(var.set_parent(hub))
     cg.add(hub.set_light(var))
+    cg.add(var.set_resume_effect(config[light.CONF_RESUME_EFFECT]))
     cg.add(var.set_num_leds(config[CONF_NUM_LEDS]))
     cg.add(var.set_dithering(config["dithering"]))
     if CONF_MAX_REFRESH_RATE in config:

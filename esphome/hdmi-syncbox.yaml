@@ -199,27 +199,6 @@ light:
     gamma_correct: 1.0
     restore_mode: RESTORE_DEFAULT_OFF
     resume_effect: true
-    on_state:
-      - lambda: |-
-          // HA includes color_mode on a simple ON, which bypasses ESPHome's
-          // resume_effect. Restore only if power is the sole value that changed.
-          static uint32_t selected_effect = 0;
-          static light::LightColorValues expected_on;
-          static bool was_off = false;
-          auto &backlight = *id(strip);
-          if (!backlight.remote_values.is_on()) {
-            expected_on = backlight.remote_values;
-            expected_on.set_state(true);
-            was_off = true;
-            return;
-          }
-          if (was_off && selected_effect != 0 && backlight.get_current_effect_index() == 0 &&
-              backlight.remote_values == expected_on) {
-            // The original command publishes and saves the result.
-            backlight.make_call().set_effect(selected_effect).set_publish(false).set_save(false).perform();
-          }
-          was_off = false;
-          selected_effect = backlight.get_current_effect_index();
     effects:
       - syncbox_video:
           name: "Ambilight"
