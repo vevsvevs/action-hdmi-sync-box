@@ -12,4 +12,11 @@ inline uint8_t dither_strip_quarters(uint16_t target, int8_t &error) {
   return static_cast<uint8_t>(level);
 }
 
+inline uint8_t strip_output_level(uint16_t target, bool dither, int8_t &error) {
+  if (dither)
+    return dither_strip_quarters((static_cast<uint32_t>(target) + 32U) / 64U, error);
+  error = 0;
+  return (static_cast<uint32_t>(target) + 128U) / 256U;
+}
+
 }  // namespace esphome::syncbox

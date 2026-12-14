@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "frame_timing.h"
 #include "input_activity.h"
 
 #include "esphome/core/color.h"
@@ -137,7 +138,7 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_hdmi_smoothing(float fraction) { this->hdmi_smoothing_ = clamp(fraction, 0.0f, 0.99f); }
+  void set_smoothing(float fraction) { this->smoothing_ = clamp(fraction, 0.0f, 0.99f); }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -224,7 +225,7 @@ class SyncBox : public Component {
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
-  void set_hdmi_interpolation(bool enabled) { this->hdmi_interpolation_ = enabled; }
+  void set_interpolation(bool enabled) { this->interpolation_ = enabled; }
   void set_side_offset(uint8_t side, uint8_t cells) {
     if (side < 4)
       this->side_offset_[side] = cells;
@@ -232,9 +233,7 @@ class SyncBox : public Component {
   void set_enable_follows_light(bool b) { this->enable_follows_light_ = b; }
   void set_light(SyncBoxLight *l) { this->light_ = l; }
 #ifdef USE_SENSOR
-  void set_video_fps_sensor(sensor::Sensor *s) { this->video_fps_sensor_ = s; }
-  void set_udp_fps_sensor(sensor::Sensor *s) { this->udp_fps_sensor_ = s; }
-  void set_led_fps_sensor(sensor::Sensor *s) { this->led_fps_sensor_ = s; }
+  void set_input_fps_sensor(sensor::Sensor *s) { this->input_fps_sensor_ = s; }
 #endif
 #ifdef USE_BINARY_SENSOR
   void set_signal_sensor(binary_sensor::BinarySensor *b) { this->signal_sensor_ = b; }
@@ -258,10 +257,11 @@ class SyncBox : public Component {
   bool uses_animation() const;
   bool uses_manual_light() const;
   bool uses_output_dithering() const;
-  void queue_strip_levels(std::vector<uint16_t> &levels, bool force);
+  void queue_strip_levels(std::vector<uint16_t> &levels, uint32_t duration, bool dither, bool force);
+  bool copy_worker_output(std::vector<float> &levels) const;
+  uint32_t interpolation_period() const;
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
-  void set_udp_smoothing(uint32_t ms) { this->udp_smoothing_us_ = ms * 1000; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
   const char *get_source() const;
@@ -293,10 +293,11 @@ class SyncBox : public Component {
  protected:
   void build_sequence_();
   bool process_frame_();
-  void poll_raw_(uint32_t now);
+  bool poll_raw_(uint32_t now);
   bool update_source_();
-  void render_hdmi_frame_(bool source_changed);
-  void interpolate_hdmi_(uint32_t now_us);
+  void prepare_udp_frame_();
+  void publish_video_target_(bool source_changed);
+  void apply_color_tuning_(float &r, float &g, float &b) const;
   void render_output_(bool clock_changed);
   bool update_strip_clock_();
   void start_strip_timer_(uint32_t period_us);
@@ -340,6 +341,9 @@ class SyncBox : public Component {
   bool strip_worker_enabled_{false};
   bool strip_frame_pending_{false};
   bool strip_frame_force_{false};
+  bool strip_frame_dither_{false};
+  bool last_output_from_worker_{false};
+  uint32_t strip_frame_duration_{0};
   bool strip_colors_pending_{false};
   uint32_t strip_worker_generation_{0};
   std::vector<uint16_t> strip_pending_levels_;
@@ -362,8 +366,8 @@ class SyncBox : public Component {
   uint8_t pix_order_[3]{0, 1, 2};
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
-  float hdmi_smoothing_{0.2f};
-  bool hdmi_interpolation_{true};
+  float smoothing_{0.2f};
+  bool interpolation_{true};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -396,6 +400,7 @@ class SyncBox : public Component {
   uint8_t *rx_buf_{nullptr};
   uint8_t *frame_buf_{nullptr};
   volatile bool frame_ready_{false};
+  uint32_t hdmi_received_us_{0};
   volatile uint32_t frames_total_{0};
   volatile uint32_t frames_partial_{0};
   volatile uint32_t frames_dropped_{0};
@@ -407,11 +412,8 @@ class SyncBox : public Component {
   Crop crop_{0, 0, 15, 15};
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
-  std::vector<float> hdmi_levels_;
-  std::vector<float> hdmi_from_, hdmi_to_, hdmi_current_;
-  uint32_t hdmi_frame_interval_us_{100000};
-  uint32_t last_hdmi_frame_us_{0}, last_hdmi_write_us_{0};
-  bool hdmi_interpolating_{false};
+  FrameCadence hdmi_cadence_, udp_cadence_;
+  std::vector<float> hdmi_levels_, udp_levels_, smoothed_levels_;
   std::vector<Color> seg_colors_;
 
   // stan
@@ -424,9 +426,8 @@ class SyncBox : public Component {
   uint16_t raw_port_{19446};
   uint32_t raw_timeout_ms_{5000};
   uint32_t raw_retry_ms_{0};
-  uint32_t udp_smoothing_us_{100000};
   uint32_t source_transition_us_{250000};
-  uint32_t next_output_us_{0}, last_output_us_{0};
+  uint32_t next_output_us_{0};
   uint32_t strip_output_period_us_{0};
   uint32_t strip_timer_tick_seen_{0};
   bool strip_timer_running_{false};
@@ -442,11 +443,8 @@ class SyncBox : public Component {
   float led_fps_{0};
   SyncBoxLight *light_{nullptr};
 #ifdef USE_SENSOR
-  uint32_t udp_frames_total_{0};
-  uint32_t stats_udp_frames_in_{0};
-  sensor::Sensor *video_fps_sensor_{nullptr};
-  sensor::Sensor *udp_fps_sensor_{nullptr};
-  sensor::Sensor *led_fps_sensor_{nullptr};
+  uint32_t last_input_fps_ms_{0};
+  sensor::Sensor *input_fps_sensor_{nullptr};
 #endif
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *signal_sensor_{nullptr};
@@ -472,7 +470,6 @@ class SyncBox : public Component {
   uint32_t sat_log_ms_{0};
   // ostatni bufor tasmy czekajacy na wysylke do satelitow (wysylka idzie z petli, nie z transmit())
   std::vector<uint8_t> sat_rgb_;
-  bool sat_hold_{false};
   uint32_t sat_us_sum_{0}, sat_us_max_{0}, sat_us_cnt_{0};  // czas obslugi jednego satelity (liczenie + UDP)
   bool sat_full_{false};              // jest satelita `full`: loop() robi kopie pola dla wysylki
   std::vector<uint8_t> full_snap_;    // kopia pola (grid_w x grid_h x 3) z chwili przetworzenia klatki
@@ -533,7 +530,7 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   // przelaczanie sasiednich poziomow w kolejnych zapisach tasmy (dithering w czasie), dzieki czemu ciemne
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
   void push_video_f(const float *rgb, size_t n, bool repeat = true);
-  void set_subframes(bool enabled) { this->subframes_ = enabled; }
+  void refresh_video_output() { this->write_precision_(false); }
   void set_dithering(bool on) { this->dither_ = on; }
   bool get_dithering() const { return this->dither_; }
   // Ponowne wyslanie aktualnego bufora (okresowe odswiezanie tasmy).
@@ -549,6 +546,7 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   light::RawBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}};
   std::vector<uint8_t> output_rgb_;
   std::vector<uint16_t> strip_target_levels_;
+  StripInterpolation fallback_interpolation_;
   std::array<float, 3> animation_correction_{1.0f, 1.0f, 1.0f};
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
@@ -560,14 +558,13 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   light::LightColorValues expected_on_;
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
-  bool subframes_{false};
   bool video_f_{false};            // bufor vid_f_ jest aktualny (tryb wideo)
   std::vector<float> vid_f_;       // kolory wideo przed zaokragleniem
   std::vector<float> rendered_;
   std::vector<float> fade_from_;
   Fade fade_{Fade::NONE};
   uint32_t fade_start_us_{0}, fade_duration_us_{0};
-  std::vector<float> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
+  std::vector<int8_t> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
 };
 
 // Efekt swiatla "Synchronizacja HDMI": dopoki jest aktywny, kolory sekcji pochodza z obrazu.
