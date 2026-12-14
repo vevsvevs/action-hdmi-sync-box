@@ -419,11 +419,11 @@ number:
     on_value:
       - lambda: id(box).set_video_brightness(x / 100.0f);
   - platform: template
-    name: "Video: saturation"
+    name: "Color: saturation"
     entity_category: config
     web_server:
-      sorting_group_id: grp_video
-      sorting_weight: 20
+      sorting_group_id: grp_color
+      sorting_weight: 75
     id: video_saturation
     optimistic: true
     restore_value: true
