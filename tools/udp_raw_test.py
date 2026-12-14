@@ -10,6 +10,10 @@ import time
 
 FPS = 60
 SECOND_NS = 1_000_000_000
+FRAME_NS = SECOND_NS // FPS
+MIN_TX_GAP_NS = FRAME_NS // 2
+LATE_TX_GAP_NS = FRAME_NS + MIN_TX_GAP_NS
+SPIN_MARGIN_NS = 1_000_000
 HALF_CYCLE = 2 * FPS
 PATTERN_FRAMES = 8 * FPS
 TOTAL_FRAMES = 2 * PATTERN_FRAMES
@@ -35,53 +39,80 @@ def rgb_frame(zones, frame):
     return bytes(channel for level in levels for channel in (level, level, level))
 
 
+def wait_until(deadline, spin_ns):
+    now = time.perf_counter_ns()
+    sleep_until = deadline - spin_ns
+    if now < sleep_until:
+        time.sleep((sleep_until - now) / SECOND_NS)
+        now = time.perf_counter_ns()
+        # Leave enough time for a coarse sleeper to wake up before the deadline.
+        spin_ns = min(FRAME_NS, max(spin_ns, now - sleep_until + SPIN_MARGIN_NS))
+    while now < deadline:
+        now = time.perf_counter_ns()
+    return now, spin_ns
+
+
 def send_test(sock, address, zones, raw):
     run = secrets.randbelow(0xFFFFFFFF) + 1
+    frames = [rgb_frame(zones, slot) for slot in range(TOTAL_FRAMES)]
     print(f"run={run:08X} target={address[0]}:{address[1]} zones={zones} probe_zone={(zones + 1) // 2}", flush=True)
     print("0–8 s: brightness pulse. 8–16 s: moving white spot.", flush=True)
     print("Mode: plain UDP RAW" if raw else "Mode: tagged UDP RAW", flush=True)
 
-    start = time.monotonic_ns()
+    spin_ns = SPIN_MARGIN_NS
+    for _ in range(3):
+        _, spin_ns = wait_until(time.perf_counter_ns() + FRAME_NS, spin_ns)
+
+    start = time.perf_counter_ns()
     next_slot = 0
     last_tx = None
     last_report = start
-    sent = skipped = late = max_gap = 0
+    sent = late = max_gap = 0
+    total_sent = total_late = total_max_gap = 0
+    reports = []
     while next_slot < TOTAL_FRAMES:
         deadline = start + (next_slot * SECOND_NS + FPS - 1) // FPS
-        now = time.monotonic_ns()
-        if now < deadline:
-            time.sleep((deadline - now) / SECOND_NS)
-            continue
-
-        slot, phase = divmod((now - start) * FPS, SECOND_NS)
+        if last_tx is not None:
+            deadline = max(deadline, last_tx + MIN_TX_GAP_NS)
+        tx, spin_ns = wait_until(deadline, spin_ns)
+        slot = (tx - start) * FPS // SECOND_NS
         if slot >= TOTAL_FRAMES:
-            skipped += TOTAL_FRAMES - next_slot
             break
-        # A late wakeup should leave a gap in the report, not a catch-up burst.
-        if phase > SECOND_NS // 2:
-            skipped += slot + 1 - next_slot
-            next_slot = slot + 1
-            continue
-        skipped += slot - next_slot
-        rgb = rgb_frame(zones, slot)
-        tx = time.monotonic_ns()
+
+        # If a whole slot elapsed during a stall, send the current frame once.
+        rgb = frames[slot]
         if not raw:
             rgb += TRAILER.pack(b"SBX1", run, slot, (tx - start) // 1000, (zones - 1) // 2)
-        sock.sendto(rgb, address)
+        next_slot = slot + 1
+        try:
+            sock.sendto(rgb, address)
+        except BlockingIOError:
+            continue
+
         if last_tx is not None:
             gap = tx - last_tx
             max_gap = max(max_gap, gap)
-            late += gap * FPS * 2 > SECOND_NS * 3
+            late += gap > LATE_TX_GAP_NS
         last_tx = tx
         sent += 1
-        next_slot = slot + 1
+        total_sent += 1
 
         if tx - last_report >= 4 * SECOND_NS:
-            print(f"seq={slot:3} tx={sent:3} skipped_slots={skipped} late={late} max_tx_gap={max_gap / 1e6:.2f} ms",
-                  flush=True)
+            reports.append(f"seq={slot:3} tx={sent:3} late={late} max_tx_gap={max_gap / 1e6:.2f} ms")
             last_report = tx
-            sent = skipped = late = max_gap = 0
-    print(f"final tx={sent} skipped_slots={skipped} late={late} max_tx_gap={max_gap / 1e6:.2f} ms", flush=True)
+            total_late += late
+            total_max_gap = max(total_max_gap, max_gap)
+            sent = late = max_gap = 0
+
+    reports.append(f"final tx={sent} late={late} max_tx_gap={max_gap / 1e6:.2f} ms")
+    total_late += late
+    total_max_gap = max(total_max_gap, max_gap)
+    skipped = TOTAL_FRAMES - total_sent
+    ok = skipped == 0 and total_late == 0
+    print(*reports, sep="\n", flush=True)
+    print(f"sender={'OK' if ok else 'UNSTABLE'} tx={total_sent}/{TOTAL_FRAMES} skipped_slots={skipped} "
+          f"late={total_late} max_tx_gap={total_max_gap / 1e6:.2f} ms", flush=True)
+    return ok
 
 
 def main():
@@ -98,7 +129,9 @@ def main():
     try:
         address = (socket.gethostbyname(args.host), args.port)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            send_test(sock, address, args.zones, args.raw)
+            sock.setblocking(False)
+            if not send_test(sock, address, args.zones, args.raw):
+                parser.exit(2)
     except KeyboardInterrupt:
         print("\nTest stopped.")
     except OSError as error:
