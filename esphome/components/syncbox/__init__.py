@@ -50,6 +50,7 @@ CONF_GRID_HEIGHT = "grid_height"
 CONF_PIXEL_ORDER = "pixel_order"
 CONF_DEPTH = "depth"
 CONF_SMOOTHING = "smoothing"
+CONF_SMOOTHING_MS = "smoothing_ms"
 CONF_SATURATION = "saturation"
 CONF_LETTERBOX_DETECTION = "letterbox_detection"
 CONF_SIGNAL_TIMEOUT = "signal_timeout"
@@ -146,7 +147,8 @@ LAYOUT_SCHEMA = cv.All(
 
 AMBILIGHT_SCHEMA = cv.Schema(
     {
-        cv.Optional(CONF_SMOOTHING, default=0.2): cv.float_range(min=0.0, max=0.99),
+        cv.Exclusive(CONF_SMOOTHING, "smoothing"): cv.float_range(min=0.0, max=0.99),
+        cv.Exclusive(CONF_SMOOTHING_MS, "smoothing"): cv.int_range(min=0, max=500),
         cv.Optional(CONF_SATURATION, default=1.3): cv.float_range(min=0.0, max=3.0),
         cv.Optional(CONF_BRIGHTNESS, default=1.0): cv.percentage,
         cv.Optional(CONF_INTERPOLATION, default=True): cv.boolean,
@@ -378,7 +380,10 @@ async def to_code(config):
         inv[chan] = pos
     cg.add(var.set_pixel_order(inv[0], inv[1], inv[2]))
     cg.add(var.set_depth(v[CONF_DEPTH]))
-    cg.add(var.set_smoothing(common[CONF_SMOOTHING]))
+    if CONF_SMOOTHING_MS in common:
+        cg.add(var.set_smoothing_ms(common[CONF_SMOOTHING_MS]))
+    elif CONF_SMOOTHING in common:
+        cg.add(var.set_smoothing(common[CONF_SMOOTHING]))
     cg.add(var.set_saturation(common[CONF_SATURATION]))
     cg.add(var.set_video_brightness(common[CONF_BRIGHTNESS]))
     cg.add(var.set_letterbox_detection(v[CONF_LETTERBOX_DETECTION]))

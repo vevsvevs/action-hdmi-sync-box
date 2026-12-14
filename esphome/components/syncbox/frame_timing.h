@@ -34,6 +34,13 @@ class FrameCadence {
 
   uint32_t period() const { return this->period_; }
 
+  float smoothing_weight_ms(float time_constant_ms) const {
+    if (time_constant_ms == 0.0f || !this->have_interval_)
+      return 1.0f;
+    return -expm1f(-static_cast<float>(this->elapsed_) / (time_constant_ms * 1000.0f));
+  }
+
+  // Used by configurations that still specify a fraction per typical frame.
   float new_frame_weight(float smoothing) const {
     if (smoothing == 0.0f || this->period_ == 0)
       return 1.0f;
@@ -48,11 +55,13 @@ class FrameCadence {
     this->last_ = now;
     if (!this->started_ || this->elapsed_ > 1000000U) {
       this->started_ = true;
+      this->have_interval_ = false;
       this->elapsed_ = this->period_ = 0;
       this->count_ = this->next_ = 0;
       this->udp_window_packets_ = 0;
       return false;
     }
+    this->have_interval_ = true;
     return true;
   }
 
@@ -69,7 +78,7 @@ class FrameCadence {
   size_t count_{0}, next_{0};
   uint32_t last_{0}, elapsed_{0}, period_{0};
   uint32_t udp_window_start_{0}, udp_window_packets_{0};
-  bool started_{false};
+  bool started_{false}, have_interval_{false};
 };
 
 struct UdpReceiveWindow {

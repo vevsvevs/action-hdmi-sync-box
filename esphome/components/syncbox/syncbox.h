@@ -139,7 +139,11 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_smoothing(float fraction) { this->smoothing_ = clamp(fraction, 0.0f, 0.99f); }
+  void set_smoothing(float fraction) { this->legacy_smoothing_ = clamp(fraction, 0.0f, 0.99f); }
+  void set_smoothing_ms(float time_constant_ms) {
+    this->smoothing_ms_ = clamp(time_constant_ms, 0.0f, 500.0f);
+    this->legacy_smoothing_ = -1.0f;
+  }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -374,7 +378,8 @@ class SyncBox : public Component {
   uint8_t pix_order_[3]{0, 1, 2};
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
-  float smoothing_{0.2f};
+  float smoothing_ms_{60.0f};
+  float legacy_smoothing_{-1.0f};
   bool interpolation_{true};
   float saturation_{1.3f};
   float video_brightness_{1.0f};

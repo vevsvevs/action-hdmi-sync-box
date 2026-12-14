@@ -221,8 +221,13 @@ void SyncBox::dump_config() {
                 this->order_[0], this->order_[1], this->order_[2], (unsigned) this->reset_us_,
                 YESNO(this->video_enabled_), this->spi_mode_, this->frame_size_, this->grid_w_, this->grid_h_,
                 this->depth_, this->saturation_, this->video_brightness_, YESNO(this->letterbox_));
-  ESP_LOGCONFIG(TAG, "  Smoothing %.2f, interpolation %s, strip dither clock %u Hz",
-                this->smoothing_, YESNO(this->interpolation_), this->strip_dither_rate_hz_);
+  ESP_LOGCONFIG(TAG, "  Interpolation %s, strip dither clock %u Hz",
+                YESNO(this->interpolation_), this->strip_dither_rate_hz_);
+  if (this->legacy_smoothing_ >= 0.0f) {
+    ESP_LOGCONFIG(TAG, "  Smoothing %.2f per input frame (legacy)", this->legacy_smoothing_);
+  } else {
+    ESP_LOGCONFIG(TAG, "  Smoothing %.0f ms", this->smoothing_ms_);
+  }
   ESP_LOGCONFIG(TAG, "  Strip transport: %s", this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
   ESP_LOGCONFIG(TAG,
@@ -581,7 +586,8 @@ void SyncBox::publish_video_target_(bool source_changed) {
     this->smoothed_levels_ = levels;
   } else {
     const auto &cadence = hdmi ? this->hdmi_cadence_ : this->udp_cadence_;
-    const float weight = cadence.new_frame_weight(this->smoothing_);
+    const float weight = this->legacy_smoothing_ >= 0.0f ? cadence.new_frame_weight(this->legacy_smoothing_)
+                                                         : cadence.smoothing_weight_ms(this->smoothing_ms_);
     for (size_t i = 0; i < levels.size(); ++i) {
       float &smoothed = this->smoothed_levels_[i];
       smoothed += (levels[i] - smoothed) * weight;
