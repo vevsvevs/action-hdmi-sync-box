@@ -11,7 +11,6 @@
 
 #include "frame_timing.h"
 #include "input_activity.h"
-#include "udp_test.h"
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -144,6 +143,7 @@ class SyncBox : public Component {
     this->smoothing_ms_ = clamp(time_constant_ms, 0.0f, 500.0f);
     this->legacy_smoothing_ = -1.0f;
   }
+  void set_smoothing_cut(float fraction) { this->smoothing_cut_ = clamp(fraction, 0.0f, 1.0f); }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -267,7 +267,6 @@ class SyncBox : public Component {
   uint32_t interpolation_period() const;
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
-  void start_udp_test();
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
   const char *get_source() const;
@@ -301,8 +300,6 @@ class SyncBox : public Component {
   bool process_frame_();
   void open_raw_socket_(uint32_t now);
   bool poll_raw_(uint32_t now);
-  void stop_local_udp_test_();
-  void log_udp_test_(uint32_t now);
   bool update_source_();
   void prepare_udp_frame_();
   void publish_video_target_(bool source_changed);
@@ -355,9 +352,6 @@ class SyncBox : public Component {
   uint32_t strip_frame_duration_{0};
   bool strip_colors_pending_{false};
   uint32_t strip_worker_generation_{0};
-  uint32_t strip_test_run_{0};
-  size_t strip_test_channel_{0};
-  UdpTestStrip strip_test_;
   std::vector<uint16_t> strip_pending_levels_;
   std::vector<uint8_t> strip_sent_colors_;
   std::vector<uint8_t> strip_report_colors_;
@@ -379,6 +373,7 @@ class SyncBox : public Component {
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
   float smoothing_ms_{60.0f};
+  float smoothing_cut_{0.15f};
   float legacy_smoothing_{-1.0f};
   bool interpolation_{true};
   float saturation_{1.3f};
@@ -426,6 +421,7 @@ class SyncBox : public Component {
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
   FrameCadence hdmi_cadence_, udp_cadence_;
+  SceneCutDetector scene_cut_;
   std::vector<float> hdmi_levels_, udp_levels_, smoothed_levels_;
   std::vector<Color> seg_colors_;
 
@@ -433,17 +429,11 @@ class SyncBox : public Component {
   SyncBoxMode mode_{MODE_LIGHT};
   AmbilightSource source_{AmbilightSource::MANUAL};
   UdpActivity raw_activity_;
-  UdpReceiveStats udp_receive_stats_;
-  UdpTest udp_test_;
-  UdpTestPacket udp_test_target_;
-  uint32_t udp_test_target_poll_us_{0};
-  uint32_t udp_local_start_us_{0}, udp_local_next_slot_{0};
-  bool udp_local_test_{false};
   std::unique_ptr<socket::Socket> raw_socket_;
   std::vector<uint8_t> raw_packet_, raw_rgb_;
   std::vector<float> aux_levels_;
   uint16_t raw_port_{19446};
-  uint32_t raw_timeout_ms_{5000};
+  uint32_t raw_timeout_ms_{1000};
   uint32_t raw_retry_ms_{0};
   uint32_t source_transition_us_{250000};
   uint32_t next_output_us_{0};

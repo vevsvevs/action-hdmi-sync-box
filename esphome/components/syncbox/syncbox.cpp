@@ -157,11 +157,12 @@ void SyncBox::setup() {
   this->build_sequence_();
   const size_t channels = this->seq_.size() * 3;
   this->raw_rgb_.resize(channels);
-  this->raw_packet_.resize(channels + UdpTestPacket::TRAILER_SIZE + 1);
+  this->raw_packet_.resize(channels + 1);
   this->aux_levels_.resize(channels);
   this->hdmi_levels_.resize(channels);
   this->udp_levels_.resize(channels);
   this->smoothed_levels_.resize(channels);
+  this->scene_cut_.reserve(channels);
   this->seg_colors_.assign(this->seq_.size(), Color::BLACK);
   this->mix_v_.assign(this->seq_.size(), 0.0f);
   this->mix_d_.assign(this->seq_.size(), 0.0f);
@@ -226,7 +227,7 @@ void SyncBox::dump_config() {
   if (this->legacy_smoothing_ >= 0.0f) {
     ESP_LOGCONFIG(TAG, "  Smoothing %.2f per input frame (legacy)", this->legacy_smoothing_);
   } else {
-    ESP_LOGCONFIG(TAG, "  Smoothing %.0f ms", this->smoothing_ms_);
+    ESP_LOGCONFIG(TAG, "  Smoothing %.0f ms, %.0f%% on scene cuts", this->smoothing_ms_, this->smoothing_cut_ * 100.0f);
   }
   ESP_LOGCONFIG(TAG, "  Strip transport: %s", this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
@@ -268,10 +269,6 @@ void SyncBox::set_mode(SyncBoxMode mode) {
   this->mode_ = mode;
   this->raw_activity_.reset();
   this->udp_cadence_ = {};
-  this->udp_receive_stats_ = {};
-  this->udp_test_ = {};
-  this->udp_test_target_ = {};
-  this->udp_local_test_ = false;
 }
 
 bool SyncBox::uses_animation() const {
@@ -292,34 +289,10 @@ const char *SyncBox::get_source() const {
   if (this->mode_ != MODE_VIDEO)
     return this->light_->is_effect_active() ? "Effect" : "Light";
   if (this->source_ == AmbilightSource::UDP)
-    return this->udp_local_test_ ? "UDP RAW (local test)" : "HyperHDR / UDP";
+    return "HyperHDR / UDP";
   if (this->source_ == AmbilightSource::HDMI)
     return "HDMI";
   return "Light (Ambilight standby)";
-}
-
-void SyncBox::start_udp_test() {
-  if (this->udp_local_test_) {
-    this->stop_local_udp_test_();
-    return;
-  }
-  if (this->mode_ != MODE_VIDEO || this->light_ == nullptr || !this->light_->is_requested_on()) {
-    ESP_LOGW("syncbox.test", "Turn on TV Backlight and select Ambilight before starting the local test");
-    return;
-  }
-  this->udp_local_start_us_ = micros();
-  this->udp_local_next_slot_ = 0;
-  this->udp_local_test_ = true;
-  this->udp_receive_stats_ = {};
-  ESP_LOGI("syncbox.test", "Local 60 FPS test started: 8 s pulse, 8 s moving spot");
-}
-
-void SyncBox::stop_local_udp_test_() {
-  this->udp_local_test_ = false;
-  this->raw_activity_.reset();
-  this->udp_cadence_ = {};
-  this->udp_test_target_ = {};
-  ESP_LOGI("syncbox.test", "Local test ended");
 }
 
 void SyncBox::open_raw_socket_(uint32_t now) {
@@ -342,20 +315,13 @@ bool SyncBox::poll_raw_(uint32_t now) {
   if (!this->raw_socket_)
     this->open_raw_socket_(now);
   const bool accept = this->mode_ == MODE_VIDEO && this->light_ != nullptr && this->light_->is_requested_on();
-  const uint32_t poll_us = accept || this->udp_local_test_ ? micros() : 0U;
-  const uint32_t local_elapsed = poll_us - this->udp_local_start_us_;
-  if (this->udp_local_test_ && (!accept || local_elapsed >= UDP_TEST_DURATION_US))
-    this->stop_local_udp_test_();
-  const bool was_active = this->raw_activity_.active();
-  const uint32_t expected_period = this->udp_cadence_.period();
   if (accept) {
+    const bool was_active = this->raw_activity_.active();
     this->raw_activity_.expire(now, this->raw_timeout_ms_);
     if (was_active && !this->raw_activity_.active())
       this->udp_cadence_ = {};
   } else {
     this->raw_activity_.reset();
-    this->udp_receive_stats_ = {};
-    this->udp_test_target_ = {};
   }
   uint32_t received = 0;
 
@@ -365,77 +331,16 @@ bool SyncBox::poll_raw_(uint32_t now) {
     const auto size = this->raw_socket_->read(this->raw_packet_.data(), this->raw_packet_.size());
     if (size < 0)
       break;
-    if (!accept || this->udp_local_test_)
+    if (!accept || static_cast<size_t>(size) != this->raw_rgb_.size())
       continue;
 
-    UdpTestPacket test;
-    const auto rgb_size = this->raw_rgb_.size();
-    if (static_cast<size_t>(size) == rgb_size) {
-      if (this->udp_test_.external_active(now)) {
-        this->udp_test_.suppressed_plain_packet();
-        continue;
-      }
-    } else {
-      if (static_cast<size_t>(size) != rgb_size + UdpTestPacket::TRAILER_SIZE ||
-          !test.parse(this->raw_packet_.data() + rgb_size, this->seq_.size()))
-        continue;
-      this->udp_test_.receive(test, now, poll_us);
-      this->udp_test_target_poll_us_ = poll_us;
-    }
-    this->udp_test_target_ = test;
-    std::copy_n(this->raw_packet_.begin(), rgb_size, this->raw_rgb_.begin());
+    std::copy_n(this->raw_packet_.begin(), this->raw_rgb_.size(), this->raw_rgb_.begin());
     this->raw_activity_.packet(now);
     ++received;
   }
-  if (this->udp_local_test_) {
-    // Keep an absolute 60 FPS schedule. If the main loop itself stalls,
-    // use the current slot and report skipped slots instead of making a burst.
-    const uint32_t slot = local_elapsed * UDP_TEST_FPS / 1000000U;
-    if (slot >= this->udp_local_next_slot_) {
-      this->udp_local_next_slot_ = slot + 1U;
-      const auto zones = this->seq_.size();
-      fill_udp_test_rgb(this->raw_rgb_.data(), zones, slot);
-      const UdpTestPacket test{this->udp_local_start_us_ | 1U, slot, slot * 1000000U / UDP_TEST_FPS,
-                               static_cast<uint8_t>((zones - 1) / 2), true};
-      this->udp_test_.receive(test, now, poll_us);
-      this->udp_test_target_poll_us_ = poll_us;
-      this->udp_test_target_ = test;
-      this->raw_activity_.packet(now);
-      received = 1;
-    }
-  }
   if (received != 0)
     this->udp_cadence_.observe_udp(strip_wire_micros(), received);
-  if (!this->udp_local_test_ && accept && (was_active || this->raw_activity_.active()))
-    this->udp_receive_stats_.observe(poll_us, received, expected_period);
   return received != 0;
-}
-
-void SyncBox::log_udp_test_(uint32_t now) {
-  UdpTestWindow stats;
-  if (!this->udp_test_.take_window(now, stats))
-    return;
-
-  const auto &packet = this->udp_test_.packet();
-  UdpTestStripWindow strip;
-  {
-    const InterruptLock lock;
-    strip = this->strip_test_.take_window(packet.run);
-  }
-  ESP_LOGI("syncbox.test",
-           "%s run=%08X seq=%u frames=%u plain_ignored=%u seq_gaps=%u old_seq=%u "
-           "tx_max=%.2f ms rx_max=%.2f ms extra_rx_gap_max=%.2f ms",
-           packet.local ? "local" : "net", (unsigned) packet.run, (unsigned) packet.sequence,
-           (unsigned) stats.packets, (unsigned) stats.plain,
-           (unsigned) stats.seq_gaps, (unsigned) stats.old_seq, stats.max_tx_gap_us / 1000.0f,
-           stats.max_rx_gap_us / 1000.0f, stats.max_extra_gap_us / 1000.0f);
-  ESP_LOGI("syncbox.test",
-           "run=%08X zone=%u G targets=%u max_step raw=%.2f color=%.2f smooth=%.2f interp=%.2f, "
-           "prepare_max=%.2f ms ticks=%u tick_gap_max=%.2f ms dither_err4=%.2f",
-           (unsigned) packet.run, (unsigned) packet.zone + 1U, (unsigned) stats.targets, stats.max_raw_step,
-           stats.max_corrected_step, stats.max_smoothed_step, strip.max_step / 256.0f,
-           stats.max_prepare_us / 1000.0f, (unsigned) strip.ticks, strip.max_gap_us / 1000.0f,
-           strip.max_mean_error_4 / 256.0f);
 }
 
 bool SyncBox::update_source_() {
@@ -571,9 +476,9 @@ void SyncBox::prepare_udp_frame_() {
     float g = this->lutf_[1][this->raw_rgb_[i + 1]];
     float b = this->lutf_[2][this->raw_rgb_[i + 2]];
     this->apply_color_tuning_(r, g, b);
-    this->udp_levels_[i] = r * this->video_brightness_;
-    this->udp_levels_[i + 1] = g * this->video_brightness_;
-    this->udp_levels_[i + 2] = b * this->video_brightness_;
+    this->udp_levels_[i] = r;
+    this->udp_levels_[i + 1] = g;
+    this->udp_levels_[i + 2] = b;
   }
 }
 
@@ -582,23 +487,20 @@ void SyncBox::publish_video_target_(bool source_changed) {
     return;
   const bool hdmi = this->source_ == AmbilightSource::HDMI;
   const auto &levels = hdmi ? this->hdmi_levels_ : this->udp_levels_;
-  if (source_changed) {
-    this->smoothed_levels_ = levels;
-  } else {
+  const bool scene_cut = this->scene_cut_.observe(levels, source_changed);
+  float weight = 1.0f;
+  if (!source_changed) {
     const auto &cadence = hdmi ? this->hdmi_cadence_ : this->udp_cadence_;
-    const float weight = this->legacy_smoothing_ >= 0.0f ? cadence.new_frame_weight(this->legacy_smoothing_)
-                                                         : cadence.smoothing_weight_ms(this->smoothing_ms_);
-    for (size_t i = 0; i < levels.size(); ++i) {
-      float &smoothed = this->smoothed_levels_[i];
-      smoothed += (levels[i] - smoothed) * weight;
-      if (std::abs(smoothed - levels[i]) < 0.001f)
-        smoothed = levels[i];
-    }
+    const float smoothing_ms = scene_cut ? this->smoothing_ms_ * this->smoothing_cut_ : this->smoothing_ms_;
+    weight = this->legacy_smoothing_ >= 0.0f ? cadence.new_frame_weight(this->legacy_smoothing_)
+                                             : cadence.smoothing_weight_ms(smoothing_ms);
   }
-  if (!hdmi && this->udp_test_target_.run != 0) {
-    const auto channel = this->udp_test_target_.green_channel();
-    this->udp_test_.target(this->raw_rgb_[channel], levels[channel], this->smoothed_levels_[channel],
-                           micros() - this->udp_test_target_poll_us_);
+  for (size_t i = 0; i < levels.size(); ++i) {
+    const float target = levels[i] * this->video_brightness_;
+    float &smoothed = this->smoothed_levels_[i];
+    smoothed += (target - smoothed) * weight;
+    if (std::abs(smoothed - target) < 0.001f)
+      smoothed = target;
   }
   this->light_->push_video_f(this->smoothed_levels_.data(), this->seq_.size(), source_changed);
 }
@@ -744,8 +646,6 @@ void SyncBox::queue_strip_levels(std::vector<uint16_t> &levels, uint32_t duratio
   this->strip_pending_levels_.swap(levels);
   this->strip_frame_duration_ = duration;
   this->strip_frame_dither_ = dither;
-  this->strip_test_run_ = this->source_ == AmbilightSource::UDP ? this->udp_test_target_.run : 0U;
-  this->strip_test_channel_ = this->udp_test_target_.green_channel();
   this->strip_frame_pending_ = true;
   this->strip_frame_force_ |= force;
 }
@@ -775,8 +675,6 @@ void SyncBox::strip_worker_loop_() {
   frame.reserve(channels * 8U);
   report.reserve(channels);
   uint32_t generation = 0;
-  uint32_t test_run = 0;
-  size_t test_channel = 0;
   bool dither = false;
 
   while (true) {
@@ -791,14 +689,11 @@ void SyncBox::strip_worker_loop_() {
         generation = this->strip_worker_generation_;
         interpolation.reset();
         errors.clear();
-        test_run = 0;
       }
       if (this->strip_frame_pending_) {
         levels.swap(this->strip_pending_levels_);
         duration = this->strip_frame_duration_;
         dither = this->strip_frame_dither_;
-        test_run = this->strip_test_run_;
-        test_channel = this->strip_test_channel_;
         retarget = true;
         this->strip_frame_pending_ = false;
         force = this->strip_frame_force_;
@@ -821,11 +716,6 @@ void SyncBox::strip_worker_loop_() {
       const uint8_t level = strip_output_level(interpolation.level(i, progress), dither, errors[i]);
       changed |= colors[i] != level;
       colors[i] = level;
-    }
-    if (test_run != 0 && test_channel < colors.size()) {
-      const auto fraction = interpolation.level(test_channel, progress);
-      const InterruptLock lock;
-      this->strip_test_.sample(test_run, now, fraction, colors[test_channel]);
     }
     if (!force && !changed)
       continue;
@@ -1009,20 +899,6 @@ void SyncBox::loop() {
   }
 #endif
   this->consume_strip_output_();
-
-  UdpReceiveWindow udp_stats;
-  const bool udp_active = this->raw_activity_.active();
-  if (this->udp_receive_stats_.take_window(udp_active, udp_stats)) {
-    ESP_LOGI("syncbox.udp",
-             "%s, dither=%u Hz, T=%.1f ms, rx=%u, batches=%u (max=%u), coalesced=%u, "
-             "late_gaps=%u (then_batch=%u, with_poll_gap=%u), max_rx_gap=%.1f ms, max_poll_gap=%.1f ms, silence=%.1f ms",
-             udp_active ? "UDP RAW" : "UDP RAW timed out", (unsigned) this->strip_dither_rate_hz_,
-             udp_stats.period_us / 1000.0f, (unsigned) udp_stats.packets, (unsigned) udp_stats.batches,
-             (unsigned) udp_stats.max_batch, (unsigned) udp_stats.coalesced, (unsigned) udp_stats.late_gaps,
-             (unsigned) udp_stats.late_then_batch, (unsigned) udp_stats.late_with_poll_gap,
-             udp_stats.max_rx_gap_us / 1000.0f, udp_stats.max_poll_gap_us / 1000.0f, udp_stats.silence_us / 1000.0f);
-  }
-  this->log_udp_test_(now);
 
   // Okresowe odswiezanie: jesli przez refresh_interval nic nie poszlo do tasmy, wyslij bufor ponownie
   // (uklady SM16703 po zaklóceniu albo po wlaczeniu zasilania moga trzymac smieci / biel).
@@ -1713,11 +1589,11 @@ bool SyncBox::process_frame_() {
       }
     }
     float *levels = &this->hdmi_levels_[s * 3];
-    levels[0] = fr * vb;
-    levels[1] = fg * vb;
-    levels[2] = fb * vb;
-    this->seg_colors_[s] = Color((uint8_t) (levels[0] + 0.5f), (uint8_t) (levels[1] + 0.5f),
-                                 (uint8_t) (levels[2] + 0.5f));
+    levels[0] = fr;
+    levels[1] = fg;
+    levels[2] = fb;
+    this->seg_colors_[s] = Color((uint8_t) (fr * vb + 0.5f), (uint8_t) (fg * vb + 0.5f),
+                                 (uint8_t) (fb * vb + 0.5f));
   }
   return true;
 }

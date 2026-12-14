@@ -295,7 +295,7 @@ CONFIG_SCHEMA = cv.All(
             ): cv.positive_time_period_microseconds,
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
             cv.Optional("udp_port", default=19446): cv.port,
-            cv.Optional("udp_timeout", default="5s"): cv.positive_time_period_milliseconds,
+            cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_AMBILIGHT): AMBILIGHT_SCHEMA,
             cv.Optional(CONF_DITHER_FREQUENCY, default=800): cv.int_range(min=300, max=800),
             cv.Optional("source_transition", default="250ms"): cv.All(
