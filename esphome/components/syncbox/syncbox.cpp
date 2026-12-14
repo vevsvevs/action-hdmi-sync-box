@@ -263,6 +263,7 @@ void SyncBox::set_mode(SyncBoxMode mode) {
   this->mode_ = mode;
   this->raw_activity_.reset();
   this->udp_cadence_ = {};
+  this->udp_receive_stats_ = {};
 }
 
 bool SyncBox::uses_animation() const {
@@ -307,13 +308,16 @@ bool SyncBox::poll_raw_(uint32_t now) {
   }
 
   const bool accept = this->mode_ == MODE_VIDEO && this->light_ != nullptr && this->light_->is_requested_on();
+  const bool was_active = this->raw_activity_.active();
+  const uint32_t poll_us = accept && was_active ? micros() : 0U;
+  const uint32_t expected_period = this->udp_cadence_.period();
   if (accept) {
-    const bool active = this->raw_activity_.active();
     this->raw_activity_.expire(now, this->raw_timeout_ms_);
-    if (active && !this->raw_activity_.active())
+    if (was_active && !this->raw_activity_.active())
       this->udp_cadence_ = {};
   } else {
     this->raw_activity_.reset();
+    this->udp_receive_stats_ = {};
   }
   uint32_t received = 0;
 
@@ -333,6 +337,8 @@ bool SyncBox::poll_raw_(uint32_t now) {
   }
   if (received != 0)
     this->udp_cadence_.observe_udp(strip_wire_micros(), received);
+  if (accept && (was_active || this->raw_activity_.active()))
+    this->udp_receive_stats_.observe(was_active ? poll_us : micros(), received, expected_period);
   return received != 0;
 }
 
@@ -875,17 +881,33 @@ void SyncBox::loop() {
     }
   }
 #ifdef USE_SENSOR
-  if (this->input_fps_sensor_ != nullptr &&
-      (source_changed || !this->input_fps_sensor_->has_state() || now - this->last_input_fps_ms_ >= 2000U)) {
-    this->last_input_fps_ms_ = now;
+  if (this->input_fps_sensor_ != nullptr) {
     const uint32_t period = this->source_ == AmbilightSource::HDMI ? this->hdmi_cadence_.period()
                             : this->source_ == AmbilightSource::UDP ? this->udp_cadence_.period() : 0U;
-    const float fps = period == 0 ? 0.0f : std::round(10000000.0f / period) * 0.1f;
-    if (!this->input_fps_sensor_->has_state() || fps != this->input_fps_sensor_->state)
-      this->input_fps_sensor_->publish_state(fps);
+    const bool first_estimate = period != 0 && this->input_fps_sensor_->state == 0.0f;
+    if (source_changed || !this->input_fps_sensor_->has_state() || first_estimate ||
+        now - this->last_input_fps_ms_ >= 10000U) {
+      this->last_input_fps_ms_ = now;
+      const float fps = period == 0 ? 0.0f : std::round(10000000.0f / period) * 0.1f;
+      if (!this->input_fps_sensor_->has_state() || fps != this->input_fps_sensor_->state)
+        this->input_fps_sensor_->publish_state(fps);
+    }
   }
 #endif
   this->consume_strip_output_();
+
+  UdpReceiveWindow udp_stats;
+  const bool udp_active = this->raw_activity_.active();
+  if (this->udp_receive_stats_.take_window(udp_active, udp_stats)) {
+    ESP_LOGI("syncbox.udp",
+             "%s, dither=%u Hz, T=%.1f ms, rx=%u, batches=%u (max=%u), coalesced=%u, "
+             "late_gaps=%u (then_batch=%u, with_poll_gap=%u), max_rx_gap=%.1f ms, max_poll_gap=%.1f ms, silence=%.1f ms",
+             udp_active ? "UDP RAW" : "UDP RAW timed out", (unsigned) this->strip_dither_rate_hz_,
+             udp_stats.period_us / 1000.0f, (unsigned) udp_stats.packets, (unsigned) udp_stats.batches,
+             (unsigned) udp_stats.max_batch, (unsigned) udp_stats.coalesced, (unsigned) udp_stats.late_gaps,
+             (unsigned) udp_stats.late_then_batch, (unsigned) udp_stats.late_with_poll_gap,
+             udp_stats.max_rx_gap_us / 1000.0f, udp_stats.max_poll_gap_us / 1000.0f, udp_stats.silence_us / 1000.0f);
+  }
 
   // Okresowe odswiezanie: jesli przez refresh_interval nic nie poszlo do tasmy, wyslij bufor ponownie
   // (uklady SM16703 po zaklóceniu albo po wlaczeniu zasilania moga trzymac smieci / biel).

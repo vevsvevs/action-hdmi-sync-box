@@ -420,6 +420,7 @@ class SyncBox : public Component {
   SyncBoxMode mode_{MODE_LIGHT};
   AmbilightSource source_{AmbilightSource::MANUAL};
   UdpActivity raw_activity_;
+  UdpReceiveStats udp_receive_stats_;
   std::unique_ptr<socket::Socket> raw_socket_;
   std::vector<uint8_t> raw_packet_, raw_rgb_;
   std::vector<float> aux_levels_;

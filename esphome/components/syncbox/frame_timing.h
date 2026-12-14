@@ -72,6 +72,70 @@ class FrameCadence {
   bool started_{false};
 };
 
+struct UdpReceiveWindow {
+  uint32_t period_us{0};
+  uint32_t packets{0}, batches{0}, coalesced{0}, max_batch{0};
+  uint32_t late_gaps{0}, late_then_batch{0}, late_with_poll_gap{0};
+  uint32_t max_rx_gap_us{0}, max_poll_gap_us{0}, silence_us{0};
+};
+
+class UdpReceiveStats {
+ public:
+  void observe(uint32_t now, uint32_t packets, uint32_t period) {
+    if (!this->started_) {
+      this->started_ = true;
+      this->window_start_us_ = this->last_poll_us_ = this->last_packet_us_ = now;
+    }
+
+    const uint32_t poll_gap = now - this->last_poll_us_;
+    this->last_poll_us_ = now;
+    this->window_.max_poll_gap_us = std::max(this->window_.max_poll_gap_us, poll_gap);
+    this->max_poll_since_packet_us_ = std::max(this->max_poll_since_packet_us_, poll_gap);
+    if (period != 0)
+      this->window_.period_us = period;
+    if (packets == 0)
+      return;
+
+    const uint32_t rx_gap = now - this->last_packet_us_;
+    this->last_packet_us_ = now;
+    this->window_.packets += packets;
+    this->window_.max_batch = std::max(this->window_.max_batch, packets);
+    this->window_.max_rx_gap_us = std::max(this->window_.max_rx_gap_us, rx_gap);
+    if (packets > 1) {
+      ++this->window_.batches;
+      this->window_.coalesced += packets - 1;
+    }
+    // UDP RAW has no sequence number or send time. These are socket-read gaps,
+    // with an indication of whether infrequent polling coincided with them.
+    if (period != 0 && rx_gap > period + period / 2) {
+      ++this->window_.late_gaps;
+      this->window_.late_then_batch += packets > 1;
+      this->window_.late_with_poll_gap += this->max_poll_since_packet_us_ > period / 2;
+    }
+    this->max_poll_since_packet_us_ = 0;
+  }
+
+  bool take_window(bool active, UdpReceiveWindow &stats) {
+    if (!this->started_ || (active && this->last_poll_us_ - this->window_start_us_ < REPORT_INTERVAL_US))
+      return false;
+    stats = this->window_;
+    stats.silence_us = this->last_poll_us_ - this->last_packet_us_;
+    if (active) {
+      this->window_ = {};
+      this->window_start_us_ = this->last_poll_us_;
+    } else {
+      *this = {};
+    }
+    return true;
+  }
+
+ private:
+  static constexpr uint32_t REPORT_INTERVAL_US = 5000000U;
+  UdpReceiveWindow window_;
+  uint32_t window_start_us_{0}, last_poll_us_{0}, last_packet_us_{0}, max_poll_since_packet_us_{0};
+  bool started_{false};
+};
+
 // RGB targets retain eight fractional bits until the dither step.
 class StripInterpolation {
  public:
