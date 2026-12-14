@@ -230,7 +230,7 @@ class SyncBox : public Component {
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
-  void set_interpolation(bool enabled) { this->interpolation_ = enabled; }
+  void set_interpolation(bool enabled);
   void set_side_offset(uint8_t side, uint8_t cells) {
     if (side < 4)
       this->side_offset_[side] = cells;
@@ -262,9 +262,11 @@ class SyncBox : public Component {
   bool uses_animation() const;
   bool uses_manual_light() const;
   bool uses_output_dithering() const;
-  void queue_strip_levels(std::vector<uint16_t> &levels, uint32_t duration, bool dither, bool force);
+  void queue_strip_levels(std::vector<uint16_t> &levels, uint32_t interpolation_us, uint32_t smoothing_us, bool dither,
+                          bool force);
   bool copy_worker_output(std::vector<float> &levels) const;
   uint32_t interpolation_period() const;
+  uint32_t output_smoothing_us() const;
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
@@ -303,6 +305,7 @@ class SyncBox : public Component {
   bool update_source_();
   void prepare_udp_frame_();
   void publish_video_target_(bool source_changed);
+  uint32_t input_frame_period_() const;
   void apply_color_tuning_(float &r, float &g, float &b) const;
   void render_output_(bool clock_changed);
   bool update_strip_clock_();
@@ -350,6 +353,7 @@ class SyncBox : public Component {
   bool strip_frame_dither_{false};
   bool last_output_from_worker_{false};
   uint32_t strip_frame_duration_{0};
+  uint32_t strip_frame_smoothing_us_{0};
   bool strip_colors_pending_{false};
   uint32_t strip_worker_generation_{0};
   std::vector<uint16_t> strip_pending_levels_;
@@ -376,6 +380,8 @@ class SyncBox : public Component {
   float smoothing_cut_{0.15f};
   float legacy_smoothing_{-1.0f};
   bool interpolation_{true};
+  bool scene_cut_frame_{false};
+  bool first_video_frame_{false};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -422,7 +428,7 @@ class SyncBox : public Component {
   uint8_t pending_count_{0};
   FrameCadence hdmi_cadence_, udp_cadence_;
   SceneCutDetector scene_cut_;
-  std::vector<float> hdmi_levels_, udp_levels_, smoothed_levels_;
+  std::vector<float> hdmi_levels_, udp_levels_;
   std::vector<Color> seg_colors_;
 
   // stan
@@ -555,7 +561,7 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   light::RawBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}};
   std::vector<uint8_t> output_rgb_;
   std::vector<uint16_t> strip_target_levels_;
-  StripInterpolation fallback_interpolation_;
+  StripTransition fallback_transition_;
   std::array<float, 3> animation_correction_{1.0f, 1.0f, 1.0f};
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};

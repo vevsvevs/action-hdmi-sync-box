@@ -34,19 +34,6 @@ class FrameCadence {
 
   uint32_t period() const { return this->period_; }
 
-  float smoothing_weight_ms(float time_constant_ms) const {
-    if (time_constant_ms == 0.0f || !this->have_interval_)
-      return 1.0f;
-    return -expm1f(-static_cast<float>(this->elapsed_) / (time_constant_ms * 1000.0f));
-  }
-
-  // Used by configurations that still specify a fraction per typical frame.
-  float new_frame_weight(float smoothing) const {
-    if (smoothing == 0.0f || this->period_ == 0)
-      return 1.0f;
-    return 1.0f - powf(smoothing, static_cast<float>(this->elapsed_) / this->period_);
-  }
-
  private:
   static constexpr uint32_t UDP_WINDOW_US = 200000U;
 
@@ -55,13 +42,11 @@ class FrameCadence {
     this->last_ = now;
     if (!this->started_ || this->elapsed_ > 1000000U) {
       this->started_ = true;
-      this->have_interval_ = false;
       this->elapsed_ = this->period_ = 0;
       this->count_ = this->next_ = 0;
       this->udp_window_packets_ = 0;
       return false;
     }
-    this->have_interval_ = true;
     return true;
   }
 
@@ -78,7 +63,7 @@ class FrameCadence {
   size_t count_{0}, next_{0};
   uint32_t last_{0}, elapsed_{0}, period_{0};
   uint32_t udp_window_start_{0}, udp_window_packets_{0};
-  bool started_{false}, have_interval_{false};
+  bool started_{false};
 };
 
 class SceneCutDetector {
@@ -98,13 +83,13 @@ class SceneCutDetector {
       }
     }
     this->previous_ = rgb;
-    // A cut affects at least 60% of the zones. A moving highlight usually
+    // A cut affects at least half the zones. A moving highlight usually
     // changes only the zones near its leading and trailing edges.
-    return comparable && changed_zones * 5 >= zones * 3;
+    return comparable && changed_zones * 2 >= zones;
   }
 
  private:
-  static constexpr float CHANNEL_STEP = 40.0f;  // Out of 255, before strip brightness.
+  static constexpr float CHANNEL_STEP = 32.0f;  // Out of 255, before strip brightness.
   std::vector<float> previous_;
 };
 
@@ -145,6 +130,17 @@ class StripInterpolation {
     return elapsed * SCALE / this->duration_;
   }
 
+  uint32_t remaining(uint32_t now) const {
+    const uint32_t elapsed = now - this->start_;
+    return elapsed < this->duration_ ? this->duration_ - elapsed : 0U;
+  }
+
+  void start_from(const std::vector<float> &levels) {
+    for (size_t i = 0; i < levels.size(); ++i)
+      this->to_[i] = static_cast<uint16_t>(levels[i] + 0.5f);
+    this->duration_ = 0;
+  }
+
   uint16_t level(size_t i, uint32_t fraction) const {
     if (fraction == SCALE)
       return this->to_[i];
@@ -157,6 +153,89 @@ class StripInterpolation {
   static constexpr uint32_t SCALE = 4096;
   std::vector<uint16_t> from_, to_;
   uint32_t start_{0}, duration_{0};
+};
+
+// Interpolate the input target when requested, then smooth on the output
+// clock. Keep the smoothing state in fractional RGB units for dithering.
+class StripTransition {
+ public:
+  void reserve(size_t channels) {
+    this->interpolation_.reserve(channels);
+    this->smoothed_.reserve(channels);
+  }
+
+  void reset() {
+    this->interpolation_.reset();
+    this->smoothing_us_ = 0;
+  }
+
+  void retarget(std::vector<uint16_t> &target, uint32_t now, uint32_t interpolation_us, uint32_t smoothing_us) {
+    const bool first = this->size() != target.size() || this->size() == 0;
+    if (!first)
+      this->advance(now);
+
+    if (smoothing_us != 0 && (first || this->smoothing_us_ == 0)) {
+      this->smoothed_.resize(target.size());
+      for (size_t i = 0; i < target.size(); ++i)
+        this->smoothed_[i] = first ? target[i] : this->interpolation_.level(i, this->progress_);
+    } else if (!first && smoothing_us == 0 && this->smoothing_us_ != 0 && interpolation_us != 0) {
+      // When a cut bypasses smoothing, start its ramp at the visible level.
+      this->interpolation_.start_from(this->smoothed_);
+    }
+
+    this->interpolation_.retarget(target, now, interpolation_us);
+    this->smoothing_us_ = smoothing_us;
+    this->progress_ = this->interpolation_.progress(now);
+    this->last_us_ = now;
+    this->settled_ = first;
+  }
+
+  void advance(uint32_t now) {
+    // A late tick can span the end of a ramp. Integrate the ramp and the
+    // following constant target separately.
+    const uint32_t remaining = this->interpolation_.remaining(this->last_us_);
+    if (this->smoothing_us_ != 0 && remaining != 0 && now - this->last_us_ > remaining)
+      this->advance_step_(this->last_us_ + remaining);
+    this->advance_step_(now);
+  }
+
+  size_t size() const { return this->interpolation_.size(); }
+
+  uint16_t level(size_t i) const {
+    if (this->smoothing_us_ == 0)
+      return this->interpolation_.level(i, this->progress_);
+    return static_cast<uint16_t>(this->smoothed_[i] + 0.5f);
+  }
+
+ private:
+  void advance_step_(uint32_t now) {
+    const uint32_t elapsed = now - this->last_us_;
+    const uint32_t previous_progress = this->progress_;
+    this->progress_ = this->interpolation_.progress(now);
+    this->last_us_ = now;
+    const bool ramping = this->progress_ != previous_progress;
+    if (elapsed == 0 || this->smoothing_us_ == 0 || (this->settled_ && !ramping))
+      return;
+
+    const float ratio = static_cast<float>(elapsed) / this->smoothing_us_;
+    const float weight = -expm1f(-ratio);
+    const float ramp_weight = ramping ? 1.0f - weight / ratio : 0.0f;
+    this->settled_ = true;
+    for (size_t i = 0; i < this->size(); ++i) {
+      const float target = this->interpolation_.level(i, this->progress_);
+      const float from = ramping ? this->interpolation_.level(i, previous_progress) : target;
+      float &level = this->smoothed_[i];
+      level += (from - level) * weight + (target - from) * ramp_weight;
+      if (std::abs(target - level) < 0.25f)
+        level = target;
+      this->settled_ &= level == target;
+    }
+  }
+
+  StripInterpolation interpolation_;
+  std::vector<float> smoothed_;
+  uint32_t last_us_{0}, smoothing_us_{0}, progress_{0};
+  bool settled_{false};
 };
 
 }  // namespace esphome::syncbox
