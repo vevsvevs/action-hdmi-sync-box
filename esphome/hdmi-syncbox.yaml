@@ -373,7 +373,7 @@ number:
     on_value:
       - lambda: id(box).set_video_gamma(x);
   - platform: template
-    name: "Color: black level"
+    name: "Color: level black"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -388,7 +388,7 @@ number:
     on_value:
       - lambda: id(box).set_video_black(x);
   - platform: template
-    name: "Color: white level"
+    name: "Color: level white"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -562,7 +562,7 @@ number:
       - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
   # This is a multiplier for the shared gamma on the B channel.
   - platform: template
-    name: "Color: B gamma"
+    name: "Color: gamma B"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -577,7 +577,7 @@ number:
     on_value:
       - lambda: id(box).set_gamma_channel(2, x);
   - platform: template
-    name: "HDMI: left offset"
+    name: "HDMI: offset left"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -591,7 +591,7 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_LEFT, (uint8_t) x);
   - platform: template
-    name: "HDMI: top offset"
+    name: "HDMI: offset top"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -605,7 +605,7 @@ number:
     on_value:
       - lambda: id(box).set_side_offset(syncbox::SIDE_TOP, (uint8_t) x);
   - platform: template
-    name: "HDMI: right offset"
+    name: "HDMI: offset right"
     entity_category: config
     web_server:
       sorting_group_id: grp_mounting
@@ -621,7 +621,7 @@ number:
 
 switch:
   - platform: template
-    name: "Section log"
+    name: "HDMI section log"
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 80
@@ -635,7 +635,7 @@ switch:
     turn_off_action:
       - lambda: id(box).set_log_sections(false);
   - platform: template
-    name: "HDMI: letterbox detection"
+    name: "HDMI: borders detection"
     entity_category: config
     web_server:
       sorting_group_id: grp_picture

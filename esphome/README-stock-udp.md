@@ -27,7 +27,7 @@
 
 На странице устройства Home Assistant **TV Backlight** находится в **Controls**, **Physical button** — в **Sensors**. В **Configuration** находятся общие настройки обоих входов, включая **Amblight brightness**, **Video: smoothing**, **Video: frame interpolation**, насыщенность и группу **Color:** с уровнями чёрного и белого, балансом RGB, гаммой и подмешиванием каналов. Подсветка из центра, затемнение, выборка и смещения зон относятся к HDMI и имеют префикс **HDMI:**.
 
-В **Diagnostics** включены **Ambilight source**, **HDMI signal** и **Input FPS**. **Average color** и **Section log** по умолчанию отключены. **Section log** записывает в журнал рассчитанные RGB-зоны HDMI по сторонам экрана примерно раз в 60 кадров. Кнопки **Restart** и **Reset (incl. Wi-Fi)** тоже относятся к **Diagnostics**. **Reset** по умолчанию отключена в Home Assistant.
+В **Diagnostics** включены **Ambilight source**, **HDMI signal** и **Input FPS**. **Average color** и **HDMI section log** по умолчанию отключены. **HDMI section log** записывает в журнал рассчитанные RGB-зоны HDMI по сторонам экрана примерно раз в 60 кадров. Кнопки **Restart** и **Reset (incl. Wi-Fi)** тоже относятся к **Diagnostics**. **Reset** по умолчанию отключена в Home Assistant.
 
 После OTA откройте **Settings → Devices & services → Integrations → ESPHome**. В строке **HDMI Sync Box** откройте меню **⋮** и нажмите **Reload**. После подключения снова откройте страницу устройства и проверьте раздел **Sensors**. Если **Physical button** осталась в **Diagnostics**, зайдите в **Settings → Devices & services → Entities**, отключите её через **Settings → Enabled → Update**, затем найдите её через **Filters → Status → Disabled** и включите обратно.
 
