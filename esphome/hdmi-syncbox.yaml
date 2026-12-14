@@ -686,6 +686,14 @@ binary_sensor:
           - button.press: do_factory_reset
 
 button:
+  - platform: template
+    name: "UDP RAW: local test"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 85
+    on_press:
+      - lambda: id(box).start_udp_test();
   - platform: factory_reset
     id: do_factory_reset
     name: "Reset (incl. Wi-Fi)"

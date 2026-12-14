@@ -11,6 +11,7 @@
 
 #include "frame_timing.h"
 #include "input_activity.h"
+#include "udp_test.h"
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -262,6 +263,7 @@ class SyncBox : public Component {
   uint32_t interpolation_period() const;
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
+  void start_udp_test();
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
   const char *get_source() const;
@@ -293,7 +295,10 @@ class SyncBox : public Component {
  protected:
   void build_sequence_();
   bool process_frame_();
+  void open_raw_socket_(uint32_t now);
   bool poll_raw_(uint32_t now);
+  void stop_local_udp_test_();
+  void log_udp_test_(uint32_t now);
   bool update_source_();
   void prepare_udp_frame_();
   void publish_video_target_(bool source_changed);
@@ -346,6 +351,9 @@ class SyncBox : public Component {
   uint32_t strip_frame_duration_{0};
   bool strip_colors_pending_{false};
   uint32_t strip_worker_generation_{0};
+  uint32_t strip_test_run_{0};
+  size_t strip_test_channel_{0};
+  UdpTestStrip strip_test_;
   std::vector<uint16_t> strip_pending_levels_;
   std::vector<uint8_t> strip_sent_colors_;
   std::vector<uint8_t> strip_report_colors_;
@@ -421,6 +429,11 @@ class SyncBox : public Component {
   AmbilightSource source_{AmbilightSource::MANUAL};
   UdpActivity raw_activity_;
   UdpReceiveStats udp_receive_stats_;
+  UdpTest udp_test_;
+  UdpTestPacket udp_test_target_;
+  uint32_t udp_test_target_poll_us_{0};
+  uint32_t udp_local_start_us_{0}, udp_local_next_slot_{0};
+  bool udp_local_test_{false};
   std::unique_ptr<socket::Socket> raw_socket_;
   std::vector<uint8_t> raw_packet_, raw_rgb_;
   std::vector<float> aux_levels_;
