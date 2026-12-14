@@ -377,7 +377,7 @@ class SyncBox : public Component {
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
   float smoothing_ms_{60.0f};
-  float smoothing_cut_{0.15f};
+  float smoothing_cut_{0.5f};
   float legacy_smoothing_{-1.0f};
   bool interpolation_{true};
   bool scene_cut_frame_{false};

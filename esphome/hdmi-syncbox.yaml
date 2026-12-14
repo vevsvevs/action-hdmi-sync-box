@@ -190,6 +190,7 @@ syncbox:
   input_fps:
     name: "Input FPS"
     entity_category: diagnostic
+    disabled_by_default: true
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 40
@@ -469,7 +470,7 @@ number:
     id: ambilight_smoothing_cut
     optimistic: true
     restore_value: true
-    initial_value: 15
+    initial_value: 50
     min_value: 0
     max_value: 100
     step: 5
