@@ -315,7 +315,7 @@ bool SyncBox::poll_raw_(uint32_t now) {
   } else {
     this->raw_activity_.reset();
   }
-  bool received = false;
+  uint32_t received = 0;
 
   // An extra byte detects oversize datagrams even when recv truncates them.
   // Limit each pass so UDP cannot monopolize the strip's main loop.
@@ -328,12 +328,12 @@ bool SyncBox::poll_raw_(uint32_t now) {
     if (accept) {
       std::copy_n(this->raw_packet_.begin(), this->raw_rgb_.size(), this->raw_rgb_.begin());
       this->raw_activity_.packet(now);
-      received = true;
+      ++received;
     }
   }
-  if (received)
-    this->udp_cadence_.observe(strip_wire_micros());
-  return received;
+  if (received != 0)
+    this->udp_cadence_.observe_udp(strip_wire_micros(), received);
+  return received != 0;
 }
 
 bool SyncBox::update_source_() {

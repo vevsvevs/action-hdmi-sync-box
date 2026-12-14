@@ -12,23 +12,24 @@ namespace esphome::syncbox {
 class FrameCadence {
  public:
   void observe(uint32_t now) {
-    this->elapsed_ = now - this->last_;
-    this->last_ = now;
-    if (!this->started_ || this->elapsed_ > 1000000U) {
-      this->started_ = true;
-      this->elapsed_ = this->period_ = 0;
-      this->count_ = this->next_ = 0;
+    if (this->update_time_(now) && this->elapsed_ >= 2000U)
+      this->record_period_(this->elapsed_);
+  }
+
+  void observe_udp(uint32_t now, uint32_t packets) {
+    if (!this->update_time_(now)) {
+      this->udp_window_start_ = now;
       return;
     }
-    // Packets drained in one burst do not describe the sender's cadence.
-    if (this->elapsed_ < 2000U)
+    // Socket reads can bunch or split arrivals. Use throughput across several
+    // frames, keeping the count even when only the last packet is rendered.
+    this->udp_window_packets_ += packets;
+    const uint32_t span = now - this->udp_window_start_;
+    if (span < UDP_WINDOW_US)
       return;
-    this->intervals_[this->next_] = this->elapsed_;
-    this->next_ = (this->next_ + 1U) % this->intervals_.size();
-    this->count_ = std::min(this->count_ + 1U, this->intervals_.size());
-    auto sorted = this->intervals_;
-    std::sort(sorted.begin(), sorted.begin() + this->count_);
-    this->period_ = (sorted[(this->count_ - 1U) / 2U] + sorted[this->count_ / 2U]) / 2U;
+    this->record_period_((span + this->udp_window_packets_ / 2U) / this->udp_window_packets_);
+    this->udp_window_start_ = now;
+    this->udp_window_packets_ = 0;
   }
 
   uint32_t period() const { return this->period_; }
@@ -40,9 +41,34 @@ class FrameCadence {
   }
 
  private:
+  static constexpr uint32_t UDP_WINDOW_US = 200000U;
+
+  bool update_time_(uint32_t now) {
+    this->elapsed_ = now - this->last_;
+    this->last_ = now;
+    if (!this->started_ || this->elapsed_ > 1000000U) {
+      this->started_ = true;
+      this->elapsed_ = this->period_ = 0;
+      this->count_ = this->next_ = 0;
+      this->udp_window_packets_ = 0;
+      return false;
+    }
+    return true;
+  }
+
+  void record_period_(uint32_t period) {
+    this->intervals_[this->next_] = period;
+    this->next_ = (this->next_ + 1U) % this->intervals_.size();
+    this->count_ = std::min(this->count_ + 1U, this->intervals_.size());
+    auto sorted = this->intervals_;
+    std::sort(sorted.begin(), sorted.begin() + this->count_);
+    this->period_ = (sorted[(this->count_ - 1U) / 2U] + sorted[this->count_ / 2U]) / 2U;
+  }
+
   std::array<uint32_t, 5> intervals_{};
   size_t count_{0}, next_{0};
   uint32_t last_{0}, elapsed_{0}, period_{0};
+  uint32_t udp_window_start_{0}, udp_window_packets_{0};
   bool started_{false};
 };
 
