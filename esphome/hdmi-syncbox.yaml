@@ -61,8 +61,8 @@ web_server:
     - id: grp_control
       name: "Control"
       sorting_weight: 10
-    - id: grp_ambilight
-      name: "Ambilight"
+    - id: grp_video
+      name: "Video"
       sorting_weight: 20
     - id: grp_picture
       name: "HDMI"
@@ -313,7 +313,7 @@ number:
     on_value:
       - lambda: id(box).set_inner_dim(x / 100.0f);   # 0 disables dimming. At 100%, edge brightness is limited by the center.
   - platform: template
-    name: "White balance R"
+    name: "Color: white balance R"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -328,7 +328,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(0, x);
   - platform: template
-    name: "White balance G"
+    name: "Color: white balance G"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -343,7 +343,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(1, x);
   - platform: template
-    name: "White balance B"
+    name: "Color: white balance B"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -358,7 +358,7 @@ number:
     on_value:
       - lambda: id(box).set_wb_channel(2, x);
   - platform: template
-    name: "Gamma"
+    name: "Color: gamma"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -373,7 +373,7 @@ number:
     on_value:
       - lambda: id(box).set_video_gamma(x);
   - platform: template
-    name: "Black level"
+    name: "Color: black level"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -388,7 +388,7 @@ number:
     on_value:
       - lambda: id(box).set_video_black(x);
   - platform: template
-    name: "White level"
+    name: "Color: white level"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -406,8 +406,8 @@ number:
     name: "Amblight brightness"
     entity_category: config
     web_server:
-      sorting_group_id: grp_ambilight
-      sorting_weight: 25
+      sorting_group_id: grp_video
+      sorting_weight: 10
     id: video_brightness
     optimistic: true
     restore_value: true
@@ -419,10 +419,10 @@ number:
     on_value:
       - lambda: id(box).set_video_brightness(x / 100.0f);
   - platform: template
-    name: "Saturation"
+    name: "Video: saturation"
     entity_category: config
     web_server:
-      sorting_group_id: grp_color
+      sorting_group_id: grp_video
       sorting_weight: 20
     id: video_saturation
     optimistic: true
@@ -434,10 +434,10 @@ number:
     on_value:
       - lambda: id(box).set_saturation(x);
   - platform: template
-    name: "Smoothing"
+    name: "Video: smoothing"
     entity_category: config
     web_server:
-      sorting_group_id: grp_ambilight
+      sorting_group_id: grp_video
       sorting_weight: 30
     id: frame_smoothing
     optimistic: true
@@ -465,11 +465,11 @@ number:
       - lambda: id(box).set_depth((uint8_t) x);
   # Cross-channel mixing changes saturated colors while keeping neutral grays.
   - platform: template
-    name: "Mix G into R"
+    name: "Color: mix G into R"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
-      sorting_weight: 120
+      sorting_weight: 80
     icon: mdi:palette
     optimistic: true
     restore_value: true
@@ -481,11 +481,11 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
   - platform: template
-    name: "Mix B into R"
+    name: "Color: mix B into R"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
-      sorting_weight: 130
+      sorting_weight: 90
     icon: mdi:palette
     optimistic: true
     restore_value: true
@@ -497,7 +497,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
   - platform: template
-    name: "Mix R into G"
+    name: "Color: mix R into G"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -513,7 +513,7 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
   - platform: template
-    name: "Mix B into G"
+    name: "Color: mix B into G"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -529,11 +529,11 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
   - platform: template
-    name: "Mix R into B"
+    name: "Color: mix R into B"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
-      sorting_weight: 90
+      sorting_weight: 120
     icon: mdi:palette
     optimistic: true
     restore_value: true
@@ -545,11 +545,11 @@ number:
     on_value:
       - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
   - platform: template
-    name: "Mix G into B"
+    name: "Color: mix G into B"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
-      sorting_weight: 80
+      sorting_weight: 130
     icon: mdi:palette
     optimistic: true
     restore_value: true
@@ -560,9 +560,9 @@ number:
     unit_of_measurement: "%"
     on_value:
       - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
-  # This is a multiplier for the global HDMI gamma on the blue channel.
+  # This is a multiplier for the shared gamma on the B channel.
   - platform: template
-    name: "B gamma"
+    name: "Color: B gamma"
     entity_category: config
     web_server:
       sorting_group_id: grp_color
@@ -621,7 +621,7 @@ number:
 
 switch:
   - platform: template
-    name: "HDMI: section log"
+    name: "Section log"
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 80
@@ -647,10 +647,10 @@ switch:
     turn_off_action:
       - lambda: id(box).set_letterbox_detection(false);
   - platform: template
-    name: "Frame interpolation"
+    name: "Video: frame interpolation"
     entity_category: config
     web_server:
-      sorting_group_id: grp_ambilight
+      sorting_group_id: grp_video
       sorting_weight: 35
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
