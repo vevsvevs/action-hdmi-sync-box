@@ -3,10 +3,14 @@
 #ifdef USE_BK72XX
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "frame_timing.h"
+#include "input_activity.h"
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -24,15 +28,16 @@
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
-#if defined(SYNCBOX_SATELLITES) || defined(SYNCBOX_CONSOLE)
 #include "esphome/components/socket/socket.h"
+#ifdef SYNCBOX_SATELLITES
+#include "esphome/components/switch/switch.h"
 #endif
 
 namespace esphome::syncbox {
 
-enum SyncBoxMode : uint8_t { MODE_LIGHT = 0, MODE_VIDEO = 1 };
+enum SyncBoxMode : uint8_t { MODE_LIGHT, MODE_VIDEO };
 enum Side : uint8_t { SIDE_LEFT = 0, SIDE_TOP = 1, SIDE_RIGHT = 2, SIDE_BOTTOM = 3 };
-// Co dostaje satelita (inne swiatlo w sieci, po E1.31/sACN):
+// Co dostaje satelita (raw UDP RGB receiver):
 enum SatelliteMode : uint8_t {
   SAT_AVERAGE = 0,  // sredni kolor calej tasmy
   SAT_MIRROR = 1,   // kopia wszystkich sekcji 1:1
@@ -40,7 +45,7 @@ enum SatelliteMode : uint8_t {
   SAT_TOP = 3,      // ... gornego
   SAT_RIGHT = 4,    // ... prawego
   SAT_BOTTOM = 5,   // ... dolnego
-  SAT_FULL = 6,     // cala siatka wideo, 170 px na universe (48x27 = 1296 px -> 8 kolejnych universe)
+  SAT_FULL = 6,     // HDMI grid in one datagram
   SAT_ROOM = 7,     // obwod pokoju: kolory krawedzi ekranu rozlozone po odcinkach tasmy lampy (segs)
 };
 
@@ -74,18 +79,16 @@ struct SatTap {
 
 struct Satellite {
   std::string name;
-  std::string address;  // IP odbiorcy; pusty = multicast 239.255.<uni_hi>.<uni_lo>
-  uint16_t universe{1};
+  std::string address;  // IPv4 address of the receiver
+  uint16_t port{19446};
   uint8_t mode{SAT_AVERAGE};
   uint16_t leds{1};  // ile pikseli RGB wyslac (average/boki); mirror = liczba sekcji
   float brightness{1.0f};
   uint32_t min_interval_us{33333};
   uint32_t last_tx_us{0};
-  uint8_t seq{0};
   struct sockaddr_storage addr;
   socklen_t addrlen{0};
   bool resolved{false};
-  bool failed{false};
   std::vector<SatSegment> segs;  // tylko SAT_ROOM
   std::vector<SatTap> taps;      // tylko SAT_ROOM: wagi diod, liczone raz przy pierwszej wysylce
   uint32_t tau_us{0};            // stala czasowa wygladzania (0 = bez)
@@ -135,7 +138,13 @@ class SyncBox : public Component {
     this->pix_order_[2] = c;
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
-  void set_smoothing(float s) { this->smoothing_ = clamp(s, 0.0f, 0.99f); }
+  void set_smoothing(float fraction) { this->legacy_smoothing_ = clamp(fraction, 0.0f, 0.99f); }
+  void set_smoothing_ms(float time_constant_ms) {
+    this->smoothing_ms_ = clamp(time_constant_ms, 0.0f, 500.0f);
+    this->legacy_smoothing_ = -1.0f;
+  }
+  void set_cut_detection(uint8_t sensitivity) { this->cut_detection_ = std::min<uint8_t>(sensitivity, 10); }
+  void set_cut_boost(float fraction) { this->cut_boost_ = clamp(fraction, 0.0f, 1.0f); }
   void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
   void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
   // Kalibracja kolorow obrazu (przed nasyceniem i jasnoscia):
@@ -161,7 +170,7 @@ class SyncBox : public Component {
   void set_letterbox_detection(bool b) {
     this->letterbox_ = b;
     if (!b) {
-      this->crop_ = Crop{0, 0, (uint8_t) (this->eff_w_ - 1), (uint8_t) (this->eff_h_ - 1)};
+      this->crop_ = Crop{0, 0, (uint8_t) (this->grid_w_ - 1), (uint8_t) (this->grid_h_ - 1)};
       this->pending_crop_ = this->crop_;
       this->pending_count_ = 0;
     }
@@ -221,10 +230,8 @@ class SyncBox : public Component {
       this->set_video_levels(this->level_black_, (uint8_t) clamp(v, 1.0f, 255.0f));
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
-  void set_auto_off(bool b) { this->auto_off_ = b; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
-  void set_interpolation(bool b) { this->interpolate_ = b; }
-  bool get_interpolation() const { return this->interpolate_; }
+  void set_interpolation(bool enabled);
   void set_side_offset(uint8_t side, uint8_t cells) {
     if (side < 4)
       this->side_offset_[side] = cells;
@@ -232,8 +239,7 @@ class SyncBox : public Component {
   void set_enable_follows_light(bool b) { this->enable_follows_light_ = b; }
   void set_light(SyncBoxLight *l) { this->light_ = l; }
 #ifdef USE_SENSOR
-  void set_video_fps_sensor(sensor::Sensor *s) { this->video_fps_sensor_ = s; }
-  void set_led_fps_sensor(sensor::Sensor *s) { this->led_fps_sensor_ = s; }
+  void set_input_fps_sensor(sensor::Sensor *s) { this->input_fps_sensor_ = s; }
 #endif
 #ifdef USE_BINARY_SENSOR
   void set_signal_sensor(binary_sensor::BinarySensor *b) { this->signal_sensor_ = b; }
@@ -242,7 +248,7 @@ class SyncBox : public Component {
   void set_average_color_sensor(text_sensor::TextSensor *t) { this->avg_sensor_ = t; }
 #endif
 #ifdef SYNCBOX_SATELLITES
-  void add_satellite(const std::string &name, const std::string &address, uint16_t universe, uint8_t mode,
+  void add_satellite(const std::string &name, const std::string &address, uint16_t port, uint8_t mode,
                      uint16_t leds, float brightness, uint8_t max_fps, uint32_t transition_ms, float gamma);
   // odcinek ostatnio dodanego satelity (tryb SAT_ROOM), w kolejnosci diod lampy
   void add_satellite_segment(float u0, float u1, uint16_t leds);
@@ -252,6 +258,21 @@ class SyncBox : public Component {
   // ---- runtime ----
   // Tryb ustawia efekt swiatla "Synchronizacja HDMI" (SyncBoxVideoEffect): start = MODE_VIDEO, stop = MODE_LIGHT.
   void set_mode(SyncBoxMode m);
+  void set_strip_dither_rate(uint16_t hz);
+  bool uses_strip_worker() const { return this->strip_worker_enabled_; }
+  bool uses_animation() const;
+  bool uses_manual_light() const;
+  bool uses_output_dithering() const;
+  void queue_strip_levels(std::vector<uint16_t> &levels, uint32_t interpolation_us, uint32_t smoothing_us, bool dither,
+                          bool force);
+  bool copy_worker_output(std::vector<float> &levels) const;
+  uint32_t interpolation_period() const;
+  uint32_t output_smoothing_us() const;
+  void set_udp_port(uint16_t port) { this->raw_port_ = port; }
+  void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
+  void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
+  bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
+  const char *get_source() const;
   SyncBoxMode get_mode() const { return this->mode_; }
   void set_enable(bool on);
   bool is_enabled() const { return this->enabled_; }
@@ -267,7 +288,6 @@ class SyncBox : public Component {
   float get_led_fps() const { return this->led_fps_; }
   uint32_t get_frames_dropped() const { return this->frames_dropped_; }
   uint8_t get_depth() const { return this->depth_; }
-  float get_smoothing() const { return this->smoothing_; }
   float get_saturation() const { return this->saturation_; }
   float get_video_brightness() const { return this->video_brightness_; }
 
@@ -278,25 +298,30 @@ class SyncBox : public Component {
   // cialo watku SPI (publiczne tylko dla trampoliny C)
   void spi_task_();
 
-  // ---- lacze z ESP32 poza obrazem: stan wejscia HDMI, konsola ESP32 po sieci ----
-#ifdef USE_TEXT_SENSOR
-  void set_hdmi_input_sensor(text_sensor::TextSensor *t) { this->hdmi_input_sensor_ = t; }
-#endif
-#ifdef USE_SENSOR
-  void set_hdmi_dropouts_sensor(sensor::Sensor *s) { this->hdmi_dropouts_sensor_ = s; }
-#endif
-  void set_console(uint16_t port, const std::string &password) {
-    this->console_port_ = port;
-    this->console_password_ = password;
-  }
-
  protected:
   void build_sequence_();
-  void process_frame_();
+  bool process_frame_();
+  void open_raw_socket_(uint32_t now);
+  bool poll_raw_(uint32_t now);
+  bool update_source_();
+  void prepare_udp_frame_();
+  void publish_video_target_(bool source_changed);
+  uint32_t input_frame_period_() const;
+  void apply_color_tuning_(float &r, float &g, float &b) const;
+  void render_output_(bool clock_changed);
+  bool update_strip_clock_();
+  void start_strip_timer_(uint32_t period_us);
+  void stop_strip_timer_();
+  bool strip_output_due_(uint32_t now, bool first);
+  void consume_strip_output_();
+  void publish_strip_colors_(const uint8_t *rgb, size_t num_leds, bool light_on);
+  void encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const;
+  void setup_strip_dma_();
+  bool write_strip_dma_(const uint8_t *frame, size_t bytes);
+  void write_strip_frame_(const uint8_t *frame, size_t bytes);
+  void strip_worker_loop_();
+  void cancel_strip_queue_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
-  void push_black_();
-  void interpolate_tick_(uint32_t now_us);
-  void push_colors_(const float *rgb);
   void cell_range_(uint8_t side, uint8_t index, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   bool inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, uint8_t &yb) const;
   void log_sections_line_();
@@ -306,7 +331,7 @@ class SyncBox : public Component {
   bool video_active_() const;
 #ifdef SYNCBOX_SATELLITES
   void send_satellites_(const uint8_t *rgb, size_t num_leds, bool light_on, bool force);
-  bool send_e131_(Satellite &sat, const uint8_t *data, size_t channels, uint16_t universe_offset = 0);
+  void send_raw_satellite_(Satellite &sat, const uint8_t *data, size_t channels);
   bool ring_tap_(float u, SatTap &tap) const;
   void prepare_satellite_(Satellite &sat);
 #endif
@@ -319,9 +344,23 @@ class SyncBox : public Component {
   uint32_t reset_us_{300};
   std::vector<uint8_t> tx_buf_;
   uint32_t last_tx_end_us_{0};
-  uint32_t last_tx_ms_{0};
+  volatile uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // 0 = bez okresowego odswiezania
   bool uart_ready_{false};
+  volatile bool strip_dma_ready_{false};
+  bool strip_worker_enabled_{false};
+  bool strip_frame_pending_{false};
+  bool strip_frame_force_{false};
+  bool strip_frame_dither_{false};
+  bool last_output_from_worker_{false};
+  uint32_t strip_frame_duration_{0};
+  uint32_t strip_frame_smoothing_us_{0};
+  bool strip_colors_pending_{false};
+  uint32_t strip_worker_generation_{0};
+  std::vector<uint16_t> strip_pending_levels_;
+  std::vector<uint8_t> strip_sent_colors_;
+  std::vector<uint8_t> strip_report_colors_;
+  uint16_t strip_dither_rate_hz_{800};
 
   // uklad tasmy
   uint8_t sides_[4]{7, 14, 7, 0};
@@ -335,14 +374,16 @@ class SyncBox : public Component {
   uint16_t frame_size_{768};
   uint8_t grid_w_{16};
   uint8_t grid_h_{16};
-  // Uklad pola w biezacej klatce: z naglowka ramki (ESP32 v10) albo z konfiguracji (ramka bez naglowka).
-  uint8_t eff_w_{16};
-  uint8_t eff_h_{16};
-  uint16_t pix_off_{0};  // poczatek danych pola w ramce (16 przy naglowku)
   uint8_t pix_order_[3]{0, 1, 2};
   uint8_t depth_{3};
   uint8_t side_offset_[4]{0, 0, 0, 0};
-  float smoothing_{0.5f};
+  float smoothing_ms_{45.0f};
+  float cut_boost_{0.8f};
+  float legacy_smoothing_{-1.0f};
+  uint8_t cut_detection_{5};
+  bool interpolation_{true};
+  bool scene_cut_frame_{false};
+  bool first_video_frame_{false};
   float saturation_{1.3f};
   float video_brightness_{1.0f};
   uint8_t level_black_{0};
@@ -354,12 +395,10 @@ class SyncBox : public Component {
   bool lut_dirty_{true};
   bool letterbox_{true};
   uint32_t signal_timeout_ms_{1000};
-  bool auto_off_{true};
   bool log_frames_{false};
   bool log_sections_{false};
   uint32_t log_us_{0};          // czas ostatniego wydruku statystyk (us) - czy log blokuje petle
   uint32_t last_log_frames_{0};
-  uint8_t headerless_run_{0};   // kolejne ramki bez poprawnego naglowka (po ramkach z naglowkiem)
   // doswietlenie ze srodka: udzial i wygladzona jasnosc srodka kazdej sekcji
   float inner_mix_{0.0f};
   float inner_dim_{0.0f};
@@ -374,124 +413,61 @@ class SyncBox : public Component {
   }
   std::vector<float> mix_v_;  // jasnosc srodka do doswietlenia: narasta powoli, opada od razu
   std::vector<float> mix_d_;  // jasnosc srodka do przygaszania: narasta od razu, opada powoli
-  // interpolacja miedzy klatkami: tasma odswiezana ~60 Hz takze przy wolnym zrodle
-  bool interpolate_{true};
-  std::vector<float> interp_from_;
-  std::vector<float> interp_to_;
-  std::vector<float> interp_cur_;
-  uint32_t frame_interval_us_{100000};
-  uint32_t last_frame_us_{0};
-  uint32_t last_interp_push_us_{0};
-  bool interp_done_{true};
-
   uint8_t *rx_buf_{nullptr};
   uint8_t *frame_buf_{nullptr};
   volatile bool frame_ready_{false};
+  uint32_t hdmi_received_us_{0};
   volatile uint32_t frames_total_{0};
   volatile uint32_t frames_partial_{0};
   volatile uint32_t frames_dropped_{0};
-  uint32_t frames_bad_{0};  // klatki z niezgodna suma kontrolna (blad transmisji SPI)
-  volatile uint32_t last_frame_ms_{0};
-  uint32_t frames_out_{0};
+  volatile uint32_t frames_out_{0};
   void *spi_thread_{nullptr};
 
-  // ---- lacze z ESP32 (opis formatu: esp32/main/link.h) ----
-  // Bufor pierscieniowy: jeden watek pisze, drugi czyta; liczniki rosna bez konca, indeks = licznik % rozmiar.
-  struct Ring {
-    uint8_t *b{nullptr};
-    uint32_t size{0};
-    volatile uint32_t w{0}, r{0};
-    uint32_t avail() const { return this->w - this->r; }
-    uint32_t space() const { return this->size - (this->w - this->r); }
-    void write(const uint8_t *d, uint32_t n) {
-      for (uint32_t i = 0; i < n; i++)
-        this->b[(this->w + i) % this->size] = d[i];
-      this->w = this->w + n;
-    }
-    uint32_t read(uint8_t *d, uint32_t max) {
-      uint32_t n = this->avail();
-      if (n > max)
-        n = max;
-      for (uint32_t i = 0; i < n; i++)
-        d[i] = this->b[(this->r + i) % this->size];
-      this->r = this->r + n;
-      return n;
-    }
-    void drop_all() { this->r = this->w; }  // tylko strona czytajaca
-  };
-  static const uint16_t AUX_LEN = 512;
-  static const uint16_t DN_MAX = 1024;
-  static const uint16_t DN_SEND = 1044;  // 8 bajtow zerowych + 9 naglowka + DN_MAX + 2 CRC, zaokraglone do 4
-  bool parse_aux_(const uint8_t *aux);
-  uint16_t build_dn_();
-  void link_loop_();
-  void console_loop_();
-  void console_close_(const char *why);
-  uint8_t aux_raw_[24]{};              // ostatni stan z ESP32; pisze watek SPI
-  volatile uint32_t aux_gen_{0};       // parzysty = aux_raw_ spojny
-  volatile uint32_t aux_seen_ms_{0};
-  volatile uint32_t aux_frames_{0}, aux_bad_{0};
-  uint8_t *dn_buf_{nullptr};           // blok zwrotny (MISO)
-  uint8_t dn_pay_[DN_MAX]{};           // porcja w dol czekajaca na potwierdzenie
-  uint16_t dn_len_{0};
-  uint8_t dn_seq_{0}, up_last_{0};
-  volatile bool tun_active_{false}, tun_resetting_{false};
-  bool reset_applied_{false};
-  Ring con_up_, con_dn_;               // ESP32 -> klient (pisze watek SPI), klient -> ESP32 (pisze petla)
-  uint16_t console_port_{0};
-  std::string console_password_;
-#ifdef SYNCBOX_CONSOLE
-  std::unique_ptr<socket::Socket> con_server_, con_client_;
-#endif
-  bool con_server_failed_{false}, con_authed_{false};
-  uint32_t con_reset_ms_{0};
-  std::string con_auth_buf_;
-  // to, co petla wie o ESP32 (kopia aux_raw_)
-  bool esp_fresh_{false};
-  uint8_t esp_flags_{0};
-  uint8_t esp_ver_logged_{0};
-  uint16_t esp_dropouts_{0};
-  bool esp_dropouts_known_{false};
-  std::string hdmi_published_;
-  uint32_t link_pub_ms_{0};
-#ifdef USE_TEXT_SENSOR
-  text_sensor::TextSensor *hdmi_input_sensor_{nullptr};
-#endif
-#ifdef USE_SENSOR
-  sensor::Sensor *hdmi_dropouts_sensor_{nullptr};
-#endif
   bool spi_started_{false};
 
   Crop crop_{0, 0, 15, 15};
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
-  std::vector<float> smooth_;
+  FrameCadence hdmi_cadence_, udp_cadence_;
+  SceneCutDetector scene_cut_;
+  std::vector<float> hdmi_levels_, udp_levels_;
   std::vector<Color> seg_colors_;
 
   // stan
   SyncBoxMode mode_{MODE_LIGHT};
+  AmbilightSource source_{AmbilightSource::MANUAL};
+  UdpActivity raw_activity_;
+  std::unique_ptr<socket::Socket> raw_socket_;
+  std::vector<uint8_t> raw_packet_, raw_rgb_;
+  std::vector<float> aux_levels_;
+  uint16_t raw_port_{5568};
+  uint32_t raw_timeout_ms_{1000};
+  uint32_t raw_retry_ms_{0};
+  uint32_t source_transition_us_{250000};
+  uint32_t next_output_us_{0};
+  uint32_t strip_output_period_us_{0};
+  uint32_t strip_timer_tick_seen_{0};
+  bool strip_timer_running_{false};
+  bool raw_open_attempted_{false}, output_active_{false};
   bool signal_{false};
-  uint32_t signal_start_ms_{0};  // poczatek biezacej serii ramek (histereza czujnika sygnalu)
+  HdmiActivity hdmi_activity_;
   // "sa ramki": liczone z licznika ramek i zegara petli glownej (bez znacznika czasu z watku SPI)
-  uint32_t sig_seen_frames_{0};
-  uint32_t sig_seen_ms_{0};
-  bool sig_stale_{true};
-  bool blanked_{false};
   uint32_t last_stats_ms_{0};
   uint32_t stats_frames_in_{0};
   uint32_t stats_frames_out_{0};
+  uint32_t strip_stats_ms_{0};
   float video_fps_{0};
   float led_fps_{0};
   SyncBoxLight *light_{nullptr};
 #ifdef USE_SENSOR
-  sensor::Sensor *video_fps_sensor_{nullptr};
-  sensor::Sensor *led_fps_sensor_{nullptr};
+  uint32_t last_input_fps_ms_{0};
+  sensor::Sensor *input_fps_sensor_{nullptr};
 #endif
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *signal_sensor_{nullptr};
 #endif
 
-  // sredni kolor (dla automatyzacji HA, np. zarowek Tuya, ktore nie znaja E1.31)
+  // sredni kolor (dla automatyzacji HA, e.g. Tuya lamps)
   Color avg_color_{Color::BLACK};
   Color avg_published_{Color::BLACK};
   uint32_t avg_published_ms_{0};
@@ -500,30 +476,31 @@ class SyncBox : public Component {
   text_sensor::TextSensor *avg_sensor_{nullptr};
 #endif
 
-  // satelity (E1.31 / sACN)
+  // UDP RAW satellites
   bool satellites_enabled_{true};
 #ifdef SYNCBOX_SATELLITES
   std::vector<Satellite> satellites_;
   std::unique_ptr<socket::Socket> udp_;
-  uint8_t e131_cid_[16]{};
   uint32_t sat_packets_{0};
   uint32_t sat_errors_{0};
   std::vector<uint8_t> side_pos_[4];  // [bok][indeks na boku] -> pozycja sekcji na tasmie TV
   uint32_t sat_log_ms_{0};
   // ostatni bufor tasmy czekajacy na wysylke do satelitow (wysylka idzie z petli, nie z transmit())
   std::vector<uint8_t> sat_rgb_;
-  bool sat_pending_{false};
-  bool sat_hold_{false};  // trwa zapis posredni tasmy: bez wysylki do satelitow
   uint32_t sat_us_sum_{0}, sat_us_max_{0}, sat_us_cnt_{0};  // czas obslugi jednego satelity (liczenie + UDP)
   bool sat_full_{false};              // jest satelita `full`: loop() robi kopie pola dla wysylki
-  std::vector<uint8_t> full_snap_;    // kopia pola (eff_w x eff_h x 3) z chwili przetworzenia klatki
+  std::vector<uint8_t> full_snap_;    // kopia pola (grid_w x grid_h x 3) z chwili przetworzenia klatki
 #endif
 };
 
-class SyncBoxLight : public light::AddressableLight {
+class SyncBoxLight : public light::AddressableLight, public light::LightRemoteValuesListener {
  public:
   void setup() override;
+  void setup_state(light::LightState *state) override;
+  void on_light_remote_values_update() override;
+  void update_state(light::LightState *state) override;
   void write_state(light::LightState *state) override;
+  std::unique_ptr<light::LightTransformer> create_default_transition() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::HARDWARE; }
 
@@ -533,46 +510,78 @@ class SyncBoxLight : public light::AddressableLight {
     traits.set_supported_color_modes({light::ColorMode::RGB});
     return traits;
   }
-  void clear_effect_data() override {
-    if (this->effect_data_ != nullptr)
-      memset(this->effect_data_, 0, this->num_leds_);
-  }
+  void clear_effect_data() override { this->strip_colors_.clear_effect_data(this->num_leds_); }
 
   void set_parent(SyncBox *p) { this->parent_ = p; }
+  void set_resume_effect(bool enabled) { this->resume_effect_ = enabled; }
   void set_num_leds(uint16_t n) { this->num_leds_ = n; }
   void set_max_refresh_rate(uint32_t us) { this->max_refresh_rate_ = us; }
+  void set_correction(float red, float green, float blue, float white = 1.0f) {
+    AddressableLight::set_correction(red, green, blue, white);
+    this->animation_correction_ = {red, green, blue};
+  }
 
-  bool is_on() const { return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on(); }
+  bool is_on() const {
+    if (this->was_off_ && this->selected_effect_ != 0)
+      return this->fade_ == Fade::POWER_OFF;
+    return this->state_parent_ != nullptr && this->state_parent_->current_values.is_on();
+  }
+  bool is_transitioning() const {
+    return this->power_fading_() || (this->state_parent_ != nullptr && this->state_parent_->is_transitioning());
+  }
+  void update_transition_default();
+  bool is_requested_on() const { return this->state_parent_ != nullptr && this->state_parent_->remote_values.is_on(); }
   // Wpisuje kolory wideo do bufora (z korekcja i jasnoscia swiatla) i planuje wyslanie.
-  void push_video(const Color *colors, size_t n);
+  void reset_precision();
+  void begin_source_transition(uint32_t duration_us);
+  void refresh_transition();
+  std::array<float, 3> normal_color() const {
+    if (this->state_parent_ == nullptr)
+      return {};
+    const auto &v = this->state_parent_->current_values;
+    const float scale = 255.0f * v.get_color_brightness();
+    return {v.get_red() * scale, v.get_green() * scale, v.get_blue() * scale};
+  }
+  void render_animation();
   // Jak wyzej, ale z kolorami ulamkowymi (0..255, R,G,B na sekcje). Czesc ulamkowa jest oddawana przez
   // przelaczanie sasiednich poziomow w kolejnych zapisach tasmy (dithering w czasie), dzieki czemu ciemne
   // kolory nie skacza miedzy poziomami 1, 2, 3 i zachowuja odcien.
-  void push_video_f(const float *rgb, const Color *colors, size_t n);
+  void push_video_f(const float *rgb, size_t n, bool repeat = true);
+  void refresh_video_output() { this->write_precision_(false); }
   void set_dithering(bool on) { this->dither_ = on; }
-  bool is_dithering() const { return this->dither_ && this->video_f_; }
   bool get_dithering() const { return this->dither_; }
-  // true = hub wysyla kazda klatke dwa razy w rownych odstepach (drugi zapis w polowie okresu): krok 1/4 poziomu
-  void set_subframes(bool two) { this->subframes_ = two; }
-  // Po wyjsciu z trybu wideo: przywraca kolor statyczny swiatla.
-  void restore_static();
   // Ponowne wyslanie aktualnego bufora (okresowe odswiezanie tasmy).
   void refresh();
 
  protected:
-  light::ESPColorView get_view_internal(int32_t index) const override;
+  enum class Fade : uint8_t { NONE, SOURCE, POWER_ON, POWER_OFF };
+  bool power_fading_() const { return this->fade_ == Fade::POWER_ON || this->fade_ == Fade::POWER_OFF; }
+  void start_fade_(Fade fade, uint32_t duration_us);
+  void turn_off_strip_();
+  void write_precision_(bool force = true);
 
-  uint8_t *buf_{nullptr};          // R,G,B na piksel
-  uint8_t *effect_data_{nullptr};
+  light::RawBufferColorAccessor strip_colors_{nullptr, nullptr, {0, 1, 2}};
+  std::vector<uint8_t> output_rgb_;
+  std::vector<uint16_t> strip_target_levels_;
+  StripTransition fallback_transition_;
+  std::array<float, 3> animation_correction_{1.0f, 1.0f, 1.0f};
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
+  uint32_t manual_transition_ms_{0};
+  bool resume_effect_{false};
+  bool was_off_{true};
+  uint32_t selected_effect_{0};
+  light::LightColorValues expected_on_;
   uint32_t max_refresh_rate_{0};
   bool dither_{true};
-  bool subframes_{false};
   bool video_f_{false};            // bufor vid_f_ jest aktualny (tryb wideo)
   std::vector<float> vid_f_;       // kolory wideo przed zaokragleniem
-  std::vector<float> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
+  std::vector<float> rendered_;
+  std::vector<float> fade_from_;
+  Fade fade_{Fade::NONE};
+  uint32_t fade_start_us_{0}, fade_duration_us_{0};
+  std::vector<int8_t> dith_err_;    // blad zaokraglenia przenoszony do nastepnego zapisu
 };
 
 // Efekt swiatla "Synchronizacja HDMI": dopoki jest aktywny, kolory sekcji pochodza z obrazu.
@@ -598,6 +607,23 @@ class SyncBoxVideoEffect : public light::AddressableLightEffect {
  protected:
   SyncBox *parent_{nullptr};
 };
+
+#ifdef SYNCBOX_SATELLITES
+class SyncBoxSatellitesSwitch : public switch_::Switch, public Component {
+ public:
+  void set_parent(SyncBox *parent) { this->parent_ = parent; }
+  void setup() override { this->restore(); }
+
+ protected:
+  void write_state(bool state) override {
+    this->parent_->set_satellites_enabled(state);
+    this->publish_state(state);
+  }
+
+ private:
+  SyncBox *parent_{nullptr};
+};
+#endif
 
 }  // namespace esphome::syncbox
 
