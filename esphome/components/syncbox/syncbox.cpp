@@ -6,6 +6,15 @@
 #include <Arduino.h>
 #include <algorithm>
 #include <cmath>
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+#include <cerrno>
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+#ifdef SYNCBOX_LWIP_PROBE
+#include <lwip/tcpip.h>
+#endif
+#endif
 #include <cstring>
 
 #include "esphome/core/application.h"
@@ -101,6 +110,58 @@ static uint32_t strip_wire_micros() {
 #endif
 }
 
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+void TimingDiagnostics::socket_result(int error) {
+  if (error == EAGAIN || error == EWOULDBLOCK) {
+    ++udp_.empty;
+  } else {
+    ++udp_.errors;
+    udp_.error = error;
+  }
+}
+
+void TimingDiagnostics::service_network(uint32_t now) {
+  if (!udp_.started)
+    return;
+#ifdef USE_WIFI
+  auto *station = wifi::global_wifi_component;
+  if (station != nullptr) {
+    const uint32_t state = station->is_connected() ? 2U : 1U;
+    if (wifi_state_ != state || now - wifi_sample_ >= 2000000U) {
+      wifi_state_ = state;
+      wifi_sample_ = now;
+      rssi_ = state == 2 ? station->wifi_rssi() : 0;
+    }
+  }
+#endif
+#ifdef SYNCBOX_LWIP_PROBE
+  // Sample the TCP/IP mailbox once during a growing gap. Never wait here,
+  // send packets, log from the callback or queue a second pending probe.
+  if (!udp_.period || udp_.probed || now - udp_.last < udp_.period + SYNCBOX_UDP_LATE_US / 2U)
+    return;
+  const uint32_t started = strip_wire_micros();
+  {
+    const InterruptLock lock;
+    if (probe_state_ == 2 || started - probe_start_ < 100000U)
+      return;
+    probe_start_ = started;
+    probe_delay_ = 0;
+    probe_state_ = 2;
+    udp_.probed = true;
+  }
+  const auto status = tcpip_try_callback([](void *ctx) {
+    auto *diag = static_cast<TimingDiagnostics *>(ctx);
+    const uint32_t completed = strip_wire_micros();
+    const InterruptLock lock;
+    diag->probe_delay_ = completed - diag->probe_start_;
+    diag->probe_state_ = 1;
+  }, this);
+  if (status != ERR_OK)
+    probe_state_ = 3;
+#endif
+}
+#endif
+
 static void wait_strip_uart_fifo() {
   while ((REG_READ(UART2_FIFO_STATUS_REG) & UART_TX_FIFO_EMPTY_BIT) == 0) {
   }
@@ -163,7 +224,9 @@ void SyncBox::setup() {
   this->udp_levels_.resize(channels);
   this->scene_cut_.reserve(channels);
 #ifdef SYNCBOX_TIMING_DIAGNOSTICS
+#ifndef SYNCBOX_LOOP_RENDER_HZ
   this->worker_zones_.setup(channels);
+#endif
   this->fallback_zones_.setup(channels);
 #endif
   this->seg_colors_.assign(this->seq_.size(), Color::BLACK);
@@ -225,8 +288,13 @@ void SyncBox::dump_config() {
                 this->order_[0], this->order_[1], this->order_[2], (unsigned) this->reset_us_,
                 YESNO(this->video_enabled_), this->spi_mode_, this->frame_size_, this->grid_w_, this->grid_h_,
                 this->depth_, this->saturation_, this->video_brightness_, YESNO(this->letterbox_));
-  ESP_LOGCONFIG(TAG, "  Interpolation %s, strip dither clock %u Hz",
+#ifdef SYNCBOX_LOOP_RENDER_HZ
+  ESP_LOGCONFIG(TAG, "  Main loop only, intermediate refresh up to %u Hz, no strip timer/task",
+                (unsigned) SYNCBOX_LOOP_RENDER_HZ);
+#else
+  ESP_LOGCONFIG(TAG, "  Interpolation %s, strip clock %u Hz",
                 YESNO(this->interpolation_), this->strip_dither_rate_hz_);
+#endif
   if (this->legacy_smoothing_ >= 0.0f) {
     ESP_LOGCONFIG(TAG, "  Smoothing %.2f per input frame (legacy)", this->legacy_smoothing_);
   } else {
@@ -335,10 +403,20 @@ bool SyncBox::poll_raw_(uint32_t now) {
   // Limit each pass so UDP cannot monopolize the strip's main loop.
   for (unsigned attempt = 0; this->raw_socket_ && attempt < 12; ++attempt) {
     const auto size = this->raw_socket_->read(this->raw_packet_.data(), this->raw_packet_.size());
-    if (size < 0)
+    if (size < 0) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      if (accept && received == 0)
+        this->timing_.socket_result(errno);
+#endif
       break;
-    if (!accept || static_cast<size_t>(size) != this->raw_rgb_.size())
+    }
+    if (!accept || static_cast<size_t>(size) != this->raw_rgb_.size()) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      if (accept && received == 0)
+        this->timing_.bad_length();
+#endif
       continue;
+    }
 
 #ifdef SYNCBOX_TIMING_DIAGNOSTICS
     this->timing_.last_rx = strip_wire_micros();
@@ -414,7 +492,12 @@ bool SyncBox::update_strip_clock_() {
                       (this->legacy_smoothing_ >= 0.0f ? this->legacy_smoothing_ > 0.0f : this->smoothing_ms_ > 0.0f);
   const bool active = this->light_ != nullptr && this->light_->is_on() &&
                       (this->uses_output_dithering() || smooth || this->interpolation_period() != 0);
-  const uint32_t period = active ? (1000000U + this->strip_dither_rate_hz_ / 2) / this->strip_dither_rate_hz_ : 0;
+#ifdef SYNCBOX_LOOP_RENDER_HZ
+  constexpr uint32_t rate = SYNCBOX_LOOP_RENDER_HZ;
+#else
+  const uint32_t rate = this->strip_dither_rate_hz_;
+#endif
+  const uint32_t period = active ? (1000000U + rate / 2) / rate : 0;
   if (period == this->strip_output_period_us_ && (!this->strip_worker_enabled_ || this->strip_dma_ready_))
     return false;
 
@@ -422,7 +505,9 @@ bool SyncBox::update_strip_clock_() {
   this->strip_output_period_us_ = period;
   if (period != 0) {
     this->next_output_us_ = micros();
+#ifndef SYNCBOX_LOOP_RENDER_HZ
     this->start_strip_timer_(period);
+#endif
   }
   return true;
 }
@@ -615,7 +700,7 @@ void SyncBox::setup_strip_dma_() {
   gdma_ctrl(CMD_GDMA_CFG_WORK_MODE, &channel);
   gdma_ctrl(CMD_GDMA_CFG_SRCADDR_LOOP, &channel);
   this->strip_dma_ready_ = true;
-#if !CFG_SUPPORT_BLE
+#if !CFG_SUPPORT_BLE && !defined(SYNCBOX_LOOP_RENDER_HZ)
   const size_t strip_channels = this->total_segments() * 3U;
   this->tx_buf_.reserve(strip_channels * 8U);
   this->strip_pending_levels_.reserve(strip_channels);
@@ -1094,6 +1179,13 @@ void SyncBox::loop() {
 #endif
   this->consume_strip_output_();
 #ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  if (source_changed && this->source_ == AmbilightSource::UDP) {
+    ESP_LOGI("syncbox.timing", "UDP output=%s period=%uus dither=%s late=%ums log_interval=%ums",
+             this->uses_strip_worker() ? "worker" : "loop", (unsigned) this->strip_output_period_us_,
+             YESNO(this->light_ != nullptr && this->uses_output_dithering()),
+             (unsigned) (SYNCBOX_UDP_LATE_US / 1000), (unsigned) (SYNCBOX_LOG_INTERVAL_US / 1000));
+  }
+  timing.service_network(strip_wire_micros());
   timing.flush(timing.loop_start, strip_wire_micros);
 #endif
 

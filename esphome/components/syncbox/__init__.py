@@ -295,6 +295,11 @@ CONFIG_SCHEMA = cv.All(
             ): cv.positive_time_period_microseconds,
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
             cv.Optional("timing_diagnostics", default=False): cv.boolean,
+            cv.Optional("strip_worker", default=True): cv.boolean,
+            cv.Optional("loop_render_hz", default=120): cv.int_range(min=30, max=400),
+            cv.Optional("timing_log_interval_ms", default=500): cv.int_range(min=100, max=5000),
+            cv.Optional("timing_udp_late_ms", default=35): cv.int_range(min=5, max=500),
+            cv.Optional("timing_lwip_probe", default=False): cv.boolean,
             cv.Optional("udp_port", default=5568): cv.port,
             cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_AMBILIGHT): AMBILIGHT_SCHEMA,
@@ -319,6 +324,12 @@ async def to_code(config):
     await cg.register_component(var, config)
     if config["timing_diagnostics"]:
         cg.add_define("SYNCBOX_TIMING_DIAGNOSTICS")
+        cg.add_define("SYNCBOX_LOG_INTERVAL_US", config["timing_log_interval_ms"] * 1000)
+        cg.add_define("SYNCBOX_UDP_LATE_US", config["timing_udp_late_ms"] * 1000)
+        if config["timing_lwip_probe"]:
+            cg.add_define("SYNCBOX_LWIP_PROBE")
+    if not config["strip_worker"]:
+        cg.add_define("SYNCBOX_LOOP_RENDER_HZ", config["loop_render_hz"])
     cg.add(var.set_udp_port(config["udp_port"]))
     cg.add(var.set_udp_timeout(config["udp_timeout"]))
     cg.add(var.set_strip_dither_rate(config[CONF_DITHER_FREQUENCY]))

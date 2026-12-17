@@ -45,7 +45,7 @@ class TimingDiagnostics {
   }
 
   void flush(uint32_t loop_time, uint32_t (*clock)()) {
-    if (loop_time - last_log_ < 100000U)
+    if (loop_time - last_log_ < SYNCBOX_LOG_INTERVAL_US)
       return;
     Event e{};
     {
@@ -70,8 +70,12 @@ class TimingDiagnostics {
         ESP_LOGW(tag, "LOOP %s gap=%.2fms", prefix, d[0] * 0.001f);
         break;
       case UDP:
-        ESP_LOGW(tag, "UDP %s expected=%.2f gap=%.2f poll_max=%.2f ms batch=%u", prefix, d[0] * 0.001f,
-                 d[1] * 0.001f, d[2] * 0.001f, (unsigned) d[3]);
+        ESP_LOGW(tag, "UDP %s expected=%.2f gap=%.2f poll_max=%.2f ms batch=%u empty=%u bad=%u errors=%u errno=%u "
+                      "wifi=%s rssi=%d lwip=%s/%.2fms",
+                 prefix, d[0] * 0.001f, d[1] * 0.001f, d[2] * 0.001f, (unsigned) d[3], (unsigned) d[4],
+                 (unsigned) d[5], (unsigned) d[6], (unsigned) d[7], d[8] == 2 ? "up" : d[8] ? "down" : "?",
+                 static_cast<int32_t>(d[9]), d[10] == 3 ? "reject" : d[10] == 2 ? "pending" : d[10] ? "ok" : "none",
+                 d[11] * 0.001f);
         break;
       case PREP:
         ESP_LOGW(tag, "PREP %s %s total=%.2f read=%.2f HDMI=%.2f color=%.2f cut=%.2f target=%.2f other=%.2f ms", prefix,
@@ -112,13 +116,17 @@ class TimingDiagnostics {
   uint32_t first_rx{0}, last_rx{0};
 
   void begin_loop(uint32_t now, bool active) {
-    if (active && loop_started_ && now - loop_start > 10000U)
-      record({LOOP, now, current.id, now - loop_start - 10000U, {now - loop_start}});
+    if (active && loop_started_ && now - loop_start > 25000U)
+      record({LOOP, now, current.id, now - loop_start - 25000U, {now - loop_start}});
     loop_started_ = active;
     loop_start = now;
     hdmi_us = color_us = cut_us = target_start = 0;
     current.video = false;
   }
+
+  void socket_result(int error);
+  void bad_length() { ++udp_.bad; }
+  void service_network(uint32_t now);
 
   void udp_poll(uint32_t start, uint32_t end, uint32_t packets, bool armed, uint32_t timeout_us) {
     read_us = end - start;
@@ -132,8 +140,19 @@ class TimingDiagnostics {
       const uint32_t at = packets ? first_rx : end;
       const uint32_t gap = at - u.last;
       if (packets || gap >= timeout_us) {
-        if (u.period && gap > u.period + std::max<uint32_t>(10000U, u.period / 2))
-          record({UDP, at, current.id + 1, gap - u.period, {u.period, gap, u.max_poll, packets}});
+        if (u.period && gap > u.period + SYNCBOX_UDP_LATE_US) {
+          uint32_t state = 0, delay = 0;
+#ifdef SYNCBOX_LWIP_PROBE
+          if (u.probed) {
+            const InterruptLock lock;
+            state = probe_state_;
+            delay = state == 2 ? at - probe_start_ : probe_delay_;
+          }
+#endif
+          record({UDP, at, current.id + 1, gap - u.period,
+                  {u.period, gap, u.max_poll, packets, u.empty, u.bad, u.errors, u.error,
+                   wifi_state_, static_cast<uint32_t>(rssi_), state, delay}});
+        }
         if (gap >= timeout_us)
           u = {};
       }
@@ -161,15 +180,16 @@ class TimingDiagnostics {
       }
     }
     u.last = last_rx;
-    u.max_poll = 0;
+    u.max_poll = u.empty = u.bad = u.errors = u.error = 0;
+    u.probed = false;
   }
 
   void prepared(uint32_t now, bool udp) {
     const uint32_t total = now - loop_start;
-    if (total > 5000U) {
+    if (total > 12000U) {
       const uint32_t target = target_start ? now - target_start : 0U;
       const uint32_t stages = read_us + hdmi_us + color_us + cut_us + target;
-      record({PREP, now, current.id, total - 5000U,
+      record({PREP, now, current.id, total - 12000U,
               {total, read_us, hdmi_us, color_us, cut_us, target, udp, total - std::min(stages, total)}});
     }
   }
@@ -179,7 +199,7 @@ class TimingDiagnostics {
 
   void wire_done(uint32_t start, uint32_t send, uint32_t fed, uint32_t end, uint32_t expected, bool dma) {
     const uint32_t total = end - encode_start;
-    if (total > expected + 2000U)
+    if (total > expected + 5000U)
       record({WIRE, end, wire_id, total - expected,
               {total, expected, encoded - encode_start, locked - encoded, send - start, fed - send, end - fed, dma}});
   }
@@ -214,8 +234,15 @@ class TimingDiagnostics {
     std::array<uint32_t, 6> samples{};
     size_t index{0}, used{0};
     uint32_t window{0}, packets{0}, poll{0}, last{0}, period{0}, max_poll{0};
-    bool started{false};
+    uint32_t empty{0}, bad{0}, errors{0}, error{0};
+    bool started{false}, probed{false};
   } udp_;
+  uint32_t wifi_sample_{0}, wifi_state_{0};
+  int32_t rssi_{0};
+#ifdef SYNCBOX_LWIP_PROBE
+  // Only one callback may be outstanding, even if the stream times out.
+  volatile uint32_t probe_state_{0}, probe_start_{0}, probe_delay_{0};
+#endif
   bool loop_started_{false};
   uint32_t last_ramp_{0}, last_tau_{0}, expected_{0};
   std::array<Event, 8> events_{};
