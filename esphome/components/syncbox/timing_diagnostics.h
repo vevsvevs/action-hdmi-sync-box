@@ -223,4 +223,6 @@ class TimingDiagnostics {
   uint32_t last_log_{0};
 };
 
+}  // namespace esphome::syncbox
+
 #endif  // SYNCBOX_TIMING_DIAGNOSTICS
