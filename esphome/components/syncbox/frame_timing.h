@@ -143,9 +143,9 @@ class StripInterpolation {
     return elapsed < this->duration_ ? this->duration_ - elapsed : 0U;
   }
 
-  void start_from(const std::vector<float> &levels) {
+  void start_from(const std::vector<uint32_t> &levels) {
     for (size_t i = 0; i < levels.size(); ++i)
-      this->to_[i] = static_cast<uint16_t>(levels[i] + 0.5f);
+      this->to_[i] = static_cast<uint16_t>((levels[i] + 32768U) >> 16);
     this->duration_ = 0;
   }
 
@@ -185,7 +185,7 @@ class StripTransition {
     if (smoothing_us != 0 && (first || this->smoothing_us_ == 0)) {
       this->smoothed_.resize(target.size());
       for (size_t i = 0; i < target.size(); ++i)
-        this->smoothed_[i] = first ? target[i] : this->interpolation_.level(i, this->progress_);
+        this->smoothed_[i] = uint32_t(first ? target[i] : this->interpolation_.level(i, this->progress_)) << 16;
     } else if (!first && smoothing_us == 0 && this->smoothing_us_ != 0 && interpolation_us != 0) {
       // When a cut bypasses smoothing, start its ramp at the visible level.
       this->interpolation_.start_from(this->smoothed_);
@@ -212,10 +212,40 @@ class StripTransition {
   uint16_t level(size_t i) const {
     if (this->smoothing_us_ == 0)
       return this->interpolation_.level(i, this->progress_);
-    return static_cast<uint16_t>(this->smoothed_[i] + 0.5f);
+    return static_cast<uint16_t>((this->smoothed_[i] + 32768U) >> 16);
   }
 
  private:
+  // Q2.30 coefficients shared by all channels. For x = dt / tau,
+  // a = 1 - exp(-x), b = 1 - a/x (linear ramp response).
+  static constexpr uint32_t ONE = 1U << 30;
+  static uint32_t multiply_(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>((uint64_t(a) * b + ONE / 2) >> 30);
+  }
+
+  static void weights_(uint32_t dt, uint32_t tau, uint32_t &a, uint32_t &b) {
+    // Reduce x to [0, 1/32]. The next term in the series for b is
+    // at most (1/32)^6 / 5040. Avoid cancellation on very short ticks.
+    uint64_t scale = tau;
+    unsigned halves = 0;
+    while (uint64_t(dt) * 32U > scale) {
+      scale <<= 1;
+      ++halves;
+    }
+    const uint32_t x = static_cast<uint32_t>(((uint64_t(dt) << 30) + scale / 2) / scale);
+    b = ONE / 120 - multiply_(x, ONE / 720);
+    b = ONE / 24 - multiply_(x, b);
+    b = ONE / 6 - multiply_(x, b);
+    b = multiply_(x, ONE / 2 - multiply_(x, b));
+    a = multiply_(x, ONE - b);
+    // Exact doubling identities: b(2x) = b + a(1-b)/2, a(2x) = a + a(1-a).
+    for (unsigned j = 0; j < halves; ++j) {
+      b += (multiply_(a, ONE - b) + 1U) >> 1;
+      a += multiply_(a, ONE - a);
+    }
+    b = std::min(b, a);
+  }
+
   void advance_step_(uint32_t now) {
     const uint32_t elapsed = now - this->last_us_;
     const uint32_t previous_progress = this->progress_;
@@ -225,23 +255,34 @@ class StripTransition {
     if (elapsed == 0 || this->smoothing_us_ == 0 || (this->settled_ && !ramping))
       return;
 
-    const float ratio = static_cast<float>(elapsed) / this->smoothing_us_;
-    const float weight = -expm1f(-ratio);
-    const float ramp_weight = ramping ? 1.0f - weight / ratio : 0.0f;
+    uint32_t a, b;
+    weights_(elapsed, this->smoothing_us_, a, b);
     this->settled_ = true;
     for (size_t i = 0; i < this->size(); ++i) {
-      const float target = this->interpolation_.level(i, this->progress_);
-      const float from = ramping ? this->interpolation_.level(i, previous_progress) : target;
-      float &level = this->smoothed_[i];
-      level += (from - level) * weight + (target - from) * ramp_weight;
-      if (std::abs(target - level) < 0.25f)
+      const uint32_t target = uint32_t(this->interpolation_.level(i, this->progress_)) << 16;
+      uint32_t &level = this->smoothed_[i];
+      if (!ramping && target == level)
+        continue;
+      // Convex combination of Q8.24 levels. The nonnegative weights
+      // sum to ONE, so the accumulator needs at most 62 bits.
+      uint64_t sum = uint64_t(level) * (ONE - a);
+      if (ramping) {
+        const uint32_t from = uint32_t(this->interpolation_.level(i, previous_progress)) << 16;
+        sum += uint64_t(from) * (a - b) + uint64_t(target) * b;
+      } else {
+        sum += uint64_t(target) * a;
+      }
+      level = static_cast<uint32_t>((sum + ONE / 2) >> 30);
+      // Original snap tolerance: 0.25 of one Q8.8 step.
+      if ((target > level ? target - level : level - target) < (1U << 14))
         level = target;
-      this->settled_ &= level == target;
+      else
+        this->settled_ = false;
     }
   }
 
   StripInterpolation interpolation_;
-  std::vector<float> smoothed_;
+  std::vector<uint32_t> smoothed_;  // Q8.24; output is rounded to Q8.8.
   uint32_t last_us_{0}, smoothing_us_{0}, progress_{0};
   bool settled_{false};
 };
