@@ -7,6 +7,7 @@ substitutions:
   friendly_name: HDMI Sync Box
 
   # Ambilight processing
+  timing_diagnostics: "true"  # Log latency outliers and hide Average color during testing.
   ambilight_smoothing_ms: "45"  # Initial value of the HA slider (0 disables smoothing).
   ambilight_gamma: "1.3"
   dither_frequency_hz: "800"    # Strip output clock.
@@ -132,6 +133,7 @@ syncbox:
     number: P24
     inverted: true          # Physical low enables the strip.
   color_order: ${strip_color_order}
+  timing_diagnostics: ${timing_diagnostics}
   udp_port: 5568
   udp_timeout: 1s
   dither_frequency: ${dither_frequency_hz}
@@ -145,6 +147,7 @@ syncbox:
     direction: ${strip_direction}
   refresh_interval: 1s      # Resend an unchanged buffer. Set 0s to disable.
   average_color:
+    internal: ${timing_diagnostics}
     name: "Average color"    # #RRGGBB, up to one update every 2s for Home Assistant automations.
     entity_category: diagnostic
     disabled_by_default: true

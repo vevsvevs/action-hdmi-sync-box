@@ -11,6 +11,9 @@
 
 #include "frame_timing.h"
 #include "input_activity.h"
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+#include "zone_timing.h"
+#endif
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -299,6 +302,11 @@ class SyncBox : public Component {
   void spi_task_();
 
  protected:
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  friend class SyncBoxLight;
+  TimingDiagnostics timing_;
+  ZoneTiming worker_zones_, fallback_zones_;
+#endif
   void build_sequence_();
   bool process_frame_();
   void open_raw_socket_(uint32_t now);
@@ -416,6 +424,9 @@ class SyncBox : public Component {
   uint8_t *rx_buf_{nullptr};
   uint8_t *frame_buf_{nullptr};
   volatile bool frame_ready_{false};
+  volatile bool skip_hdmi_{false};
+  uint32_t last_hdmi_count_{0};
+  bool hdmi_target_ready_{false};
   uint32_t hdmi_received_us_{0};
   volatile uint32_t frames_total_{0};
   volatile uint32_t frames_partial_{0};

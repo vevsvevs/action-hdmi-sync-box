@@ -162,6 +162,10 @@ void SyncBox::setup() {
   this->hdmi_levels_.resize(channels);
   this->udp_levels_.resize(channels);
   this->scene_cut_.reserve(channels);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  this->worker_zones_.setup(channels);
+  this->fallback_zones_.setup(channels);
+#endif
   this->seg_colors_.assign(this->seq_.size(), Color::BLACK);
   this->mix_v_.assign(this->seq_.size(), 0.0f);
   this->mix_d_.assign(this->seq_.size(), 0.0f);
@@ -322,6 +326,9 @@ bool SyncBox::poll_raw_(uint32_t now) {
   } else {
     this->raw_activity_.reset();
   }
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t poll_start = strip_wire_micros();
+#endif
   uint32_t received = 0;
 
   // An extra byte detects oversize datagrams even when recv truncates them.
@@ -333,17 +340,26 @@ bool SyncBox::poll_raw_(uint32_t now) {
     if (!accept || static_cast<size_t>(size) != this->raw_rgb_.size())
       continue;
 
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    this->timing_.last_rx = strip_wire_micros();
+    if (received == 0)
+      this->timing_.first_rx = this->timing_.last_rx;
+#endif
     std::copy_n(this->raw_packet_.begin(), this->raw_rgb_.size(), this->raw_rgb_.begin());
     this->raw_activity_.packet(now);
     ++received;
   }
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  this->timing_.udp_poll(poll_start, strip_wire_micros(), received, accept, this->raw_timeout_ms_ * 1000U);
+#endif
   if (received != 0)
     this->udp_cadence_.observe_udp(strip_wire_micros(), received);
   return received != 0;
 }
 
 bool SyncBox::update_source_() {
-  const auto next = select_ambilight_source(this->mode_ == MODE_VIDEO, this->signal_, this->raw_activity_.active());
+  const auto next = select_ambilight_source(this->mode_ == MODE_VIDEO, this->signal_ && this->hdmi_target_ready_,
+                                             this->raw_activity_.active());
   if (next == this->source_)
     return false;
 
@@ -516,12 +532,22 @@ void SyncBox::publish_video_target_(bool source_changed) {
   const bool hdmi = this->source_ == AmbilightSource::HDMI;
   const auto &levels = hdmi ? this->hdmi_levels_ : this->udp_levels_;
   this->first_video_frame_ = source_changed;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t cut_start = strip_wire_micros();
+#endif
   this->scene_cut_frame_ = this->scene_cut_.observe(levels, source_changed, this->cut_detection_);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  this->timing_.target_start = strip_wire_micros();
+  this->timing_.cut_us = this->timing_.target_start - cut_start;
+  this->timing_.current.cut = this->scene_cut_frame_;
+#endif
   for (size_t i = 0; i < levels.size(); ++i)
     this->aux_levels_[i] = levels[i] * this->video_brightness_;
   this->light_->push_video_f(this->aux_levels_.data(), this->seq_.size(), source_changed);
+#ifndef SYNCBOX_TIMING_DIAGNOSTICS
   if (this->scene_cut_frame_)
     ESP_LOGI(TAG, "Ambilight cut detected (%s)", hdmi ? "HDMI" : "UDP RAW");
+#endif
 }
 
 void SyncBox::set_strip_dither_rate(uint16_t hz) {
@@ -632,7 +658,11 @@ bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
   gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
   this->strip_dma_ready_ = false;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  this->timing_.record({TimingDiagnostics::DMA_TIMEOUT, strip_wire_micros(), this->timing_.wire_id, 0});
+#else
   ESP_LOGW(TAG, "Strip DMA completion timed out; using CPU transmission");
+#endif
   if (transferred)
     return true;
 
@@ -662,13 +692,30 @@ void SyncBox::queue_strip_levels(std::vector<uint16_t> &levels, uint32_t interpo
     this->set_enable(true);
     delayMicroseconds(2000);
   }
-  const InterruptLock lock;
-  this->strip_pending_levels_.swap(levels);
-  this->strip_frame_duration_ = interpolation_us;
-  this->strip_frame_smoothing_us_ = smoothing_us;
-  this->strip_frame_dither_ = dither;
-  this->strip_frame_pending_ = true;
-  this->strip_frame_force_ |= force;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  TimingDiagnostics::Frame replaced;
+  const uint32_t queued_at = strip_wire_micros();
+#endif
+  {
+    const InterruptLock lock;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    if (this->strip_frame_pending_)
+      replaced = this->timing_.pending;
+    this->timing_.pending = this->timing_.current;
+    this->timing_.pending.queued = queued_at;
+#endif
+    this->strip_pending_levels_.swap(levels);
+    this->strip_frame_duration_ = interpolation_us;
+    this->strip_frame_smoothing_us_ = smoothing_us;
+    this->strip_frame_dither_ = dither;
+    this->strip_frame_pending_ = true;
+    this->strip_frame_force_ |= force;
+  }
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t wait = queued_at - replaced.queued;
+  if (replaced.video && wait > 4000U)
+    this->timing_.record({TimingDiagnostics::QUEUE, queued_at, replaced.id, wait - 4000U, {wait, 1}});
+#endif
 }
 
 bool SyncBox::copy_worker_output(std::vector<float> &levels) const {
@@ -695,23 +742,43 @@ void SyncBox::strip_worker_loop_() {
   colors.reserve(channels);
   frame.reserve(channels * 8U);
   report.reserve(channels);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  TimingDiagnostics::Frame trace;
+  uint32_t previous_tick = 0;
+  bool ticking = false;
+#endif
   uint32_t generation = 0;
   bool dither = false;
 
   while (true) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    const auto notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uint32_t tick_period = 0;
+#else
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+#endif
     bool force = false, retarget = false;
     uint32_t interpolation_us = 0, smoothing_us = 0;
     {
       const InterruptLock lock;
       if (!this->strip_worker_enabled_)
         continue;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      tick_period = this->strip_output_period_us_;
+#endif
       if (generation != this->strip_worker_generation_) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+        ticking = false;
+        trace = {};
+#endif
         generation = this->strip_worker_generation_;
         transition.reset();
         errors.clear();
       }
       if (this->strip_frame_pending_) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+        trace = this->timing_.pending;
+#endif
         levels.swap(this->strip_pending_levels_);
         interpolation_us = this->strip_frame_duration_;
         smoothing_us = this->strip_frame_smoothing_us_;
@@ -723,6 +790,18 @@ void SyncBox::strip_worker_loop_() {
       }
     }
     const uint32_t now = strip_wire_micros();
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    const uint32_t gap = ticking ? now - previous_tick : tick_period;
+    previous_tick = now;
+    if (!ticking)
+      this->worker_zones_.reset();
+    if (retarget) {
+      const uint32_t wait = now - trace.queued;
+      if (wait > 4000U)
+        this->timing_.record({TimingDiagnostics::QUEUE, now, trace.id, wait - 4000U, {wait, 0}});
+      this->worker_zones_.target(trace, levels, transition, colors, interpolation_us, smoothing_us, now);
+    }
+#endif
     if (retarget)
       transition.retarget(levels, now, interpolation_us, smoothing_us);
     else
@@ -740,10 +819,24 @@ void SyncBox::strip_worker_loop_() {
       changed |= colors[i] != level;
       colors[i] = level;
     }
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    this->worker_zones_.rendered(transition, now);
+    const uint32_t encode_start = strip_wire_micros();
+    const uint32_t calc = encode_start - now;
+    if (tick_period && (gap > 4 * tick_period || calc > tick_period || (ticking && notifications > 4))) {
+      const uint32_t excess = std::max(gap, calc) > tick_period ? std::max(gap, calc) - tick_period : 0;
+      this->timing_.record({TimingDiagnostics::RENDER, now, trace.id, excess,
+                            {tick_period, gap, calc, ticking && notifications ? uint32_t(notifications - 1) : 0U}});
+    }
+    ticking = true;
+#endif
     if (!force && !changed)
       continue;
 
     this->encode_strip_frame_(colors.data(), colors.size(), frame);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    const uint32_t encoded = strip_wire_micros();
+#endif
     xSemaphoreTake(strip_wire_mutex, portMAX_DELAY);
     bool current;
     {
@@ -751,7 +844,16 @@ void SyncBox::strip_worker_loop_() {
       current = this->strip_worker_enabled_ && generation == this->strip_worker_generation_;
     }
     if (current) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      this->timing_.wire_id = trace.id;
+      this->timing_.encode_start = encode_start;
+      this->timing_.encoded = encoded;
+      this->timing_.locked = strip_wire_micros();
+#endif
       this->write_strip_frame_(frame.data(), frame.size());
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      this->worker_zones_.sent(this->timing_, colors, this->last_tx_end_us_);
+#endif
       report = colors;
       const InterruptLock lock;
       if (generation == this->strip_worker_generation_) {
@@ -789,21 +891,41 @@ void SyncBox::encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vect
 }
 
 void SyncBox::write_strip_frame_(const uint8_t *frame, size_t bytes) {
-  const int32_t since = static_cast<int32_t>(strip_wire_micros() - this->last_tx_end_us_);
-  if (since < static_cast<int32_t>(this->reset_us_))
-    delayMicroseconds(this->reset_us_ - std::max<int32_t>(since, 0) + 1U);
+  const uint32_t start = strip_wire_micros();
+  const int32_t since = static_cast<int32_t>(start - this->last_tx_end_us_);
+  const uint32_t reset_wait = since < static_cast<int32_t>(this->reset_us_)
+                                  ? this->reset_us_ - std::max<int32_t>(since, 0) + 1U
+                                  : 0U;
+  if (reset_wait)
+    delayMicroseconds(reset_wait);
 
-  if (this->write_strip_dma_(frame, bytes)) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t send = strip_wire_micros();
+  uint32_t fed;
+#endif
+  const bool dma = this->write_strip_dma_(frame, bytes);
+  if (dma) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    fed = strip_wire_micros();
+#endif
     wait_strip_uart_fifo();
   } else {
     const InterruptLock lock;
     Serial2.write(frame, bytes);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    fed = strip_wire_micros();
+#endif
     wait_strip_uart_fifo();
   }
   delayMicroseconds(3);
   this->last_tx_end_us_ = strip_wire_micros();
   this->last_tx_ms_ = millis();
   this->frames_out_ = this->frames_out_ + 1U;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  // UART 6N1 transmits eight bits per encoded byte.
+  const uint32_t nominal = (bytes * 8000U + UART_BAUD / 1000U - 1) / (UART_BAUD / 1000U);
+  this->timing_.wire_done(start, send, fed, this->last_tx_end_us_, nominal + reset_wait, dma);
+#endif
 }
 
 void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
@@ -824,10 +946,22 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
     delayMicroseconds(2000);
   }
 
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t encode_start = strip_wire_micros();
+#endif
   this->encode_strip_frame_(rgb, num_leds * 3U, this->tx_buf_);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  const uint32_t encoded = strip_wire_micros();
+#endif
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
   if (strip_worker_task != nullptr)
     xSemaphoreTake(strip_wire_mutex, portMAX_DELAY);
+#endif
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  this->timing_.wire_id = this->timing_.current.id;
+  this->timing_.encode_start = encode_start;
+  this->timing_.encoded = encoded;
+  this->timing_.locked = strip_wire_micros();
 #endif
   this->write_strip_frame_(this->tx_buf_.data(), this->tx_buf_.size());
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
@@ -855,12 +989,33 @@ void SyncBox::publish_strip_colors_(const uint8_t *rgb, size_t num_leds, bool li
 
 void SyncBox::loop() {
   const uint32_t now = millis();
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  auto &timing = this->timing_;
+  timing.begin_loop(strip_wire_micros(), this->source_ != AmbilightSource::MANUAL);
+#endif
   const bool received_udp_frame = this->poll_raw_(now);
   bool received_hdmi_frame = false;
 #ifdef SYNCBOX_VIDEO
+  const bool udp_active = this->raw_activity_.active();
+  if (this->skip_hdmi_ != udp_active) {
+    this->skip_hdmi_ = udp_active;
+    this->hdmi_target_ready_ = false;
+    this->hdmi_cadence_ = {};
+  }
+  const uint32_t captures = this->frames_total_;
+  const bool spi_activity = captures != this->last_hdmi_count_;
+  this->last_hdmi_count_ = captures;
   const bool consumed_hdmi_frame = this->frame_ready_;
-  if (consumed_hdmi_frame) {
+  if (consumed_hdmi_frame && !udp_active) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    const uint32_t hdmi_start = strip_wire_micros();
+    timing.current.received = this->hdmi_received_us_;
+#endif
     received_hdmi_frame = this->process_frame_();
+    this->hdmi_target_ready_ = received_hdmi_frame;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    timing.hdmi_us = strip_wire_micros() - hdmi_start;
+#endif
 #ifdef SYNCBOX_SATELLITES
     // Satelita `full` wysyla cale pole pozniej, z konca loop(). Kopia teraz, poki bufor nalezy do petli: po zwolnieniu
     // flagi watek SPI wpisuje do frame_buf_ nastepna klatke i pakiety szlyby z dwoch klatek naraz.
@@ -870,7 +1025,7 @@ void SyncBox::loop() {
     }
 #endif
   }
-  const bool sig = this->hdmi_activity_.update(now, received_hdmi_frame, true, this->signal_timeout_ms_);
+  const bool sig = this->hdmi_activity_.update(now, spi_activity, true, this->signal_timeout_ms_);
   const bool signal_changed = sig != this->signal_;
   if (signal_changed) {
     this->signal_ = sig;
@@ -895,9 +1050,26 @@ void SyncBox::loop() {
     this->output_active_ = false;
     const bool udp = this->source_ == AmbilightSource::UDP;
     if (source_changed || (udp ? received_udp_frame : received_hdmi_frame)) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      ++timing.current.id;
+      timing.current.video = !source_changed;
       if (udp)
+        timing.current.received = timing.last_rx;
+#endif
+      if (udp) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+        const uint32_t color_start = strip_wire_micros();
+#endif
         this->prepare_udp_frame_();
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+        timing.color_us = strip_wire_micros() - color_start;
+#endif
+      }
       this->publish_video_target_(source_changed);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+      timing.prepared(strip_wire_micros(), udp);
+      timing.current.video = false;
+#endif
     } else if (clock_changed) {
       this->light_->refresh();
     } else if (!this->uses_strip_worker() && this->strip_output_period_us_ != 0 &&
@@ -921,6 +1093,9 @@ void SyncBox::loop() {
   }
 #endif
   this->consume_strip_output_();
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  timing.flush(timing.loop_start, strip_wire_micros);
+#endif
 
   // Okresowe odswiezanie: jesli przez refresh_interval nic nie poszlo do tasmy, wyslij bufor ponownie
   // (uklady SM16703 po zaklóceniu albo po wlaczeniu zasilania moga trzymac smieci / biel).
@@ -1348,6 +1523,9 @@ void SyncBox::spi_task_() {
       continue;
     }
     this->frames_total_++;
+    // Keep draining SPI DMA so the next capture is fresh on UDP timeout.
+    if (this->skip_hdmi_)
+      continue;
     if (!this->frame_ready_) {
       memcpy(this->frame_buf_, this->rx_buf_, fs);
       this->hdmi_received_us_ = strip_wire_micros();
@@ -1876,12 +2054,27 @@ void SyncBoxLight::write_precision_(bool force) {
   const bool video_transition = this->fade_ == Fade::NONE;
   const uint32_t interpolation_us = video_transition ? this->parent_->interpolation_period() : 0U;
   const uint32_t smoothing_us = video_transition ? this->parent_->output_smoothing_us() : 0U;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  auto &diagnostics = this->parent_->timing_;
+  auto &trace = diagnostics.current;
+  trace.video &= video_transition;
+  if (trace.video)
+    trace.expected10 = diagnostics.expected_response(interpolation_us, smoothing_us);
+#endif
   if (use_worker) {
     this->fallback_transition_.reset();
     this->parent_->queue_strip_levels(this->strip_target_levels_, interpolation_us, smoothing_us, dither, force);
     return;
   }
 
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  auto &zones = this->parent_->fallback_zones_;
+  const uint32_t render_start = strip_wire_micros();
+  trace.queued = render_start;
+  if (trace.video || !video_transition || !this->parent_->uses_video_brightness())
+    zones.target(trace, this->strip_target_levels_, this->fallback_transition_, this->output_rgb_, interpolation_us,
+                 smoothing_us, render_start);
+#endif
   this->fallback_transition_.retarget(this->strip_target_levels_, now, interpolation_us, smoothing_us);
   bool changed = false;
   for (size_t i = 0; i < this->vid_f_.size(); ++i) {
@@ -1891,8 +2084,19 @@ void SyncBoxLight::write_precision_(bool force) {
     changed |= this->output_rgb_[i] != level;
     this->output_rgb_[i] = level;
   }
-  if (force || changed)
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  zones.rendered(this->fallback_transition_, render_start);
+  const uint32_t calc = strip_wire_micros() - render_start;
+  const uint32_t tick = this->parent_->strip_output_period_us_;
+  if (tick && calc > tick)
+    diagnostics.record({TimingDiagnostics::RENDER, render_start, trace.id, calc - tick, {tick, 0, calc, 0}});
+#endif
+  if (force || changed) {
     this->parent_->transmit(this->output_rgb_.data(), this->num_leds_, true);
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    zones.sent(diagnostics, this->output_rgb_, this->parent_->last_tx_end_us_);
+#endif
+  }
 }
 
 void SyncBoxLight::push_video_f(const float *rgb, size_t n, bool repeat) {
