@@ -12,10 +12,11 @@ substitutions:
   ambilight_gamma: "1.3"
   # A: false/false = main loop only, no strip timer or temporal dithering.
   # B: true/false = worker without dithering. C: true/true = normal output.
-  strip_worker: "false"
-  strip_dithering: "false"
+  strip_worker: "true"
+  strip_dithering: "true"
   loop_render_hz: "120"         # Main-loop intermediate refresh ceiling. New targets are processed immediately.
-  dither_frequency_hz: "400"    # Worker timer only. Also try 800.
+  dither_frequency_hz: "800"    # Worker timer only. Use 600 for a lower-load comparison.
+  preference_sync_interval: 60s # Optional: try 73s to test whether periodic stalls follow the sync.
   timing_log_interval_ms: "500" # Minimum spacing across all timing warnings.
   timing_udp_late_ms: "35"      # Excess above the estimated input period.
   timing_lwip_probe: "true"     # Local queue probe only, no network packets.
@@ -29,6 +30,9 @@ substitutions:
   # Viewed from the front: up the right edge, across the top, down the left edge.
   strip_start_corner: bottom_right
   strip_direction: counter_clockwise
+
+preferences:
+  flash_write_interval: ${preference_sync_interval}
 
 esphome:
   name: ${name}

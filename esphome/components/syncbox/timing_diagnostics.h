@@ -67,7 +67,9 @@ class TimingDiagnostics {
              (unsigned) e.count, e.excess * 0.001f);
     switch (e.kind) {
       case LOOP:
-        ESP_LOGW(tag, "LOOP %s gap=%.2fms", prefix, d[0] * 0.001f);
+        ESP_LOGW(tag, "LOOP %s gap=%.2f inside=%.2f outside=%.2f ms stats60=%uus log=%uus renders=%u",
+                 prefix, d[0] * 0.001f, d[1] * 0.001f, d[2] * 0.001f, (unsigned) d[3],
+                 (unsigned) d[4], (unsigned) d[5]);
         break;
       case UDP:
         ESP_LOGW(tag, "UDP %s expected=%.2f gap=%.2f poll_max=%.2f ms batch=%u empty=%u bad=%u errors=%u errno=%u "
@@ -115,9 +117,68 @@ class TimingDiagnostics {
   uint32_t loop_start{0}, read_us{0}, hdmi_us{0}, color_us{0}, cut_us{0}, target_start{0};
   uint32_t first_rx{0}, last_rx{0};
 
+  // Only the renderer writes samples. On the single-core BK7238 the main
+  // loop can snapshot/reset under the same interrupt lock as the producer.
+  struct RenderWindow {
+    uint32_t ticks{}, targets{}, missed{}, max_missed{}, max_gap{}, max_calc{};
+    uint32_t new_us{}, step_us{}, new_over{}, step_over{}, long_gaps{};
+  };
+  void sample_render(uint32_t tick, uint32_t gap, uint32_t calc, uint32_t missed, bool target) {
+    const InterruptLock lock;
+    auto &s = render_;
+    render_count_ = render_count_ + 1U;
+    ++s.ticks;
+    s.missed += missed;
+    s.max_missed = std::max(s.max_missed, missed);
+    s.max_gap = std::max(s.max_gap, gap);
+    s.max_calc = std::max(s.max_calc, calc);
+    s.long_gaps += gap > 5000U;
+    if (target) {
+      ++s.targets;
+      s.new_us += calc;
+      s.new_over += calc > tick;
+    } else {
+      s.step_us += calc;
+      s.step_over += calc > tick;
+    }
+  }
+
+  void report_render(uint32_t now, uint32_t sent, bool worker, uint32_t tick) {
+    const uint32_t elapsed = now - window_start_;
+    if (window_started_ && elapsed < 10000000U)
+      return;
+    RenderWindow s;
+    {
+      const InterruptLock lock;
+      s = render_;
+      render_ = {};
+    }
+    const uint32_t writes = sent - window_sent_;
+    window_sent_ = sent;
+    window_start_ = now;
+    const bool ready = window_started_;
+    window_started_ = true;
+    if (!ready || !s.ticks)
+      return;
+    const float hz = 1000000.0f / elapsed;
+    const uint32_t steps = s.ticks - s.targets;
+    ESP_LOGI("syncbox.timing", "RENDER %s tick=%uus hz=%.1f tx_hz=%.1f ticks=%u missed=%u max_miss=%u "
+             "gap_max=%.2fms gaps_gt5ms=%u calc_max=%uus new=%u avg_new=%uus avg_step=%uus over_new=%u over_step=%u",
+             worker ? "worker" : "loop", (unsigned) tick, s.ticks * hz, writes * hz, (unsigned) s.ticks,
+             (unsigned) s.missed, (unsigned) s.max_missed, s.max_gap * 0.001f, (unsigned) s.long_gaps,
+             (unsigned) s.max_calc, (unsigned) s.targets, (unsigned) (s.targets ? s.new_us / s.targets : 0U),
+             (unsigned) (steps ? s.step_us / steps : 0U), (unsigned) s.new_over, (unsigned) s.step_over);
+  }
+
+  uint32_t stats60_us{0}, log_us{0}, loop_end{0};
+
   void begin_loop(uint32_t now, bool active) {
+    const uint32_t renders = render_count_;
     if (active && loop_started_ && now - loop_start > 25000U)
-      record({LOOP, now, current.id, now - loop_start - 25000U, {now - loop_start}});
+      record({LOOP, now, current.id, now - loop_start - 25000U,
+              {now - loop_start, loop_end - loop_start, now - loop_end, stats60_us, log_us, renders - loop_renders_}});
+    loop_renders_ = renders;
+    stats60_us = log_us = 0;
     loop_started_ = active;
     loop_start = now;
     hdmi_us = color_us = cut_us = target_start = 0;
@@ -230,6 +291,10 @@ class TimingDiagnostics {
   }
 
  private:
+  RenderWindow render_{};
+  volatile uint32_t render_count_{0};
+  uint32_t loop_renders_{0}, window_start_{0}, window_sent_{0};
+  bool window_started_{false};
   struct UdpWindow {
     std::array<uint32_t, 6> samples{};
     size_t index{0}, used{0};

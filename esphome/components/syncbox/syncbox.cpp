@@ -908,10 +908,14 @@ void SyncBox::strip_worker_loop_() {
     this->worker_zones_.rendered(transition, now);
     const uint32_t encode_start = strip_wire_micros();
     const uint32_t calc = encode_start - now;
-    if (tick_period && (gap > 4 * tick_period || calc > tick_period || (ticking && notifications > 4))) {
+    const uint32_t missed = ticking && notifications ? uint32_t(notifications - 1) : 0U;
+    if (tick_period)
+      this->timing_.sample_render(tick_period, gap, calc, missed, retarget);
+    // Keep individual timestamps only for stalls long enough to affect video.
+    if (tick_period && (gap >= 10000U || calc >= 10000U)) {
       const uint32_t excess = std::max(gap, calc) > tick_period ? std::max(gap, calc) - tick_period : 0;
       this->timing_.record({TimingDiagnostics::RENDER, now, trace.id, excess,
-                            {tick_period, gap, calc, ticking && notifications ? uint32_t(notifications - 1) : 0U}});
+                            {tick_period, gap, calc, missed}});
     }
     ticking = true;
 #endif
@@ -1186,7 +1190,10 @@ void SyncBox::loop() {
              (unsigned) (SYNCBOX_UDP_LATE_US / 1000), (unsigned) (SYNCBOX_LOG_INTERVAL_US / 1000));
   }
   timing.service_network(strip_wire_micros());
+  const uint32_t log_start = strip_wire_micros();
+  timing.report_render(log_start, this->frames_out_, this->uses_strip_worker(), this->strip_output_period_us_);
   timing.flush(timing.loop_start, strip_wire_micros);
+  timing.log_us = strip_wire_micros() - log_start;
 #endif
 
   // Okresowe odswiezanie: jesli przez refresh_interval nic nie poszlo do tasmy, wyslij bufor ponownie
@@ -1205,11 +1212,17 @@ void SyncBox::loop() {
   }
 
   if (now - this->last_stats_ms_ >= 60000) {
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    const uint32_t stats_start = strip_wire_micros();
+#endif
     const float dt = (now - this->last_stats_ms_) / 1000.0f;
     const uint32_t fin = this->frames_total_;
     this->video_fps_ = (fin - this->stats_frames_in_) / dt;
     this->stats_frames_in_ = fin;
     this->last_stats_ms_ = now;
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+    timing.stats60_us = strip_wire_micros() - stats_start;
+#endif
   }
 #ifdef USE_TEXT_SENSOR
   if (this->avg_sensor_ != nullptr && this->avg_dirty_ && (uint32_t) (now - this->avg_published_ms_) >= 2000) {
@@ -1230,6 +1243,9 @@ void SyncBox::loop() {
   // Keep the receiver's stream alive even if the physical strip has not changed.
   if (!this->sat_rgb_.empty() && this->light_ != nullptr && this->light_->is_on())
     this->send_satellites_(this->sat_rgb_.data(), this->sat_rgb_.size() / 3, true, false);
+#endif
+#ifdef SYNCBOX_TIMING_DIAGNOSTICS
+  timing.loop_end = strip_wire_micros();
 #endif
 }
 
@@ -2180,7 +2196,9 @@ void SyncBoxLight::write_precision_(bool force) {
   zones.rendered(this->fallback_transition_, render_start);
   const uint32_t calc = strip_wire_micros() - render_start;
   const uint32_t tick = this->parent_->strip_output_period_us_;
-  if (tick && calc > tick)
+  if (tick)
+    diagnostics.sample_render(tick, 0, calc, 0, trace.video);
+  if (tick && calc >= 10000U && calc > tick)
     diagnostics.record({TimingDiagnostics::RENDER, render_start, trace.id, calc - tick, {tick, 0, calc, 0}});
 #endif
   if (force || changed) {
