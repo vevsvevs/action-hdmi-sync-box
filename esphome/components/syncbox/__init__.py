@@ -1,8 +1,10 @@
 """Eurodomest / LSC HDMI Sync Box (2. gen, T1-U / BK7238) - komponent ESPHome."""
 
+from ipaddress import IPv4Address
+
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import binary_sensor, sensor, socket, text_sensor
+from esphome.components import binary_sensor, sensor, socket, switch, text_sensor
 from esphome.components.light.effects import register_addressable_effect
 from esphome.components.light.types import AddressableLightEffect
 import esphome.config_validation as cv
@@ -16,18 +18,17 @@ from esphome.const import (
     CONF_MODE,
     CONF_NAME,
     CONF_NUMBER,
-    CONF_PASSWORD,
     CONF_PORT,
-    STATE_CLASS_MEASUREMENT,
 )
 
 CODEOWNERS = ["@mati"]
 DEPENDENCIES = ["libretiny"]
-AUTO_LOAD = ["sensor", "binary_sensor", "text_sensor", "socket"]
+AUTO_LOAD = ["sensor", "binary_sensor", "text_sensor", "socket", "switch"]
 
 syncbox_ns = cg.esphome_ns.namespace("syncbox")
 SyncBox = syncbox_ns.class_("SyncBox", cg.Component)
 SyncBoxVideoEffect = syncbox_ns.class_("SyncBoxVideoEffect", AddressableLightEffect)
+SyncBoxSatellitesSwitch = syncbox_ns.class_("SyncBoxSatellitesSwitch", switch.Switch, cg.Component)
 
 CONF_SYNCBOX_ID = "syncbox_id"
 CONF_LAYOUT = "layout"
@@ -39,6 +40,15 @@ CONF_START_CORNER = "start_corner"
 CONF_DIRECTION = "direction"
 CONF_COLOR_ORDER = "color_order"
 CONF_VIDEO = "video"
+CONF_AMBILIGHT = "ambilight"
+CONF_DITHERING_SWITCH = "dithering_switch"
+CONF_INTERPOLATION_SWITCH = "interpolation_switch"
+
+# Conservative budget based on BK7238 measurements with 28 zones at 800 Hz.
+ZONE_UPDATES_PER_SECOND = 28 * 700
+MAX_RENDER_HZ = 800
+MIN_DITHER_HZ = 300
+MIN_INTERPOLATION_HZ = 120
 CONF_ENABLED = "enabled"
 CONF_SPI_MODE = "spi_mode"
 CONF_FRAME_SIZE = "frame_size"
@@ -47,20 +57,16 @@ CONF_GRID_HEIGHT = "grid_height"
 CONF_PIXEL_ORDER = "pixel_order"
 CONF_DEPTH = "depth"
 CONF_SMOOTHING = "smoothing"
+CONF_SMOOTHING_MS = "smoothing_ms"
 CONF_SATURATION = "saturation"
 CONF_LETTERBOX_DETECTION = "letterbox_detection"
 CONF_SIGNAL_TIMEOUT = "signal_timeout"
-CONF_AUTO_OFF = "auto_off"
 CONF_LOG_FRAMES = "log_frames"
 CONF_INNER_MIX = "inner_mix"
 CONF_INNER_DIM = "inner_dim"
 CONF_INTERPOLATION = "interpolation"
-CONF_VIDEO_FPS = "video_fps"
-CONF_LED_FPS = "led_fps"
+CONF_INPUT_FPS = "input_fps"
 CONF_HDMI_SIGNAL = "hdmi_signal"
-CONF_HDMI_INPUT = "hdmi_input"
-CONF_HDMI_DROPOUTS = "hdmi_dropouts"
-CONF_ESP32_CONSOLE = "esp32_console"
 CONF_RESET_TIME = "reset_time"
 CONF_REFRESH_INTERVAL = "refresh_interval"
 CONF_WHITE_BALANCE = "white_balance"
@@ -71,7 +77,7 @@ CONF_BLACK_LEVEL = "black_level"
 CONF_WHITE_LEVEL = "white_level"
 CONF_AVERAGE_COLOR = "average_color"
 CONF_SATELLITES = "satellites"
-CONF_UNIVERSE = "universe"
+CONF_SATELLITES_SWITCH = "satellites_switch"
 CONF_LEDS = "leds"
 CONF_MAX_FPS = "max_fps"
 CONF_WALLS = "walls"
@@ -87,7 +93,7 @@ SATELLITE_MODES = {
     "top": 3,
     "right": 4,
     "bottom": 5,
-    "full": 6,  # cala siatka 16x16 (256 px) w dwoch kolejnych universach
+    "full": 6,  # whole HDMI grid in one datagram
     "room": 7,  # obwod pokoju: kolory krawedzi ekranu rozlozone po scianach (patrz walls)
 }
 
@@ -113,7 +119,17 @@ ORDERS = {
 }
 
 
+def zone_count(layout):
+    return sum(layout[side] for side in (CONF_LEFT, CONF_TOP, CONF_RIGHT, CONF_BOTTOM))
+
+
+def _render_rate(layout):
+    return min(MAX_RENDER_HZ, ZONE_UPDATES_PER_SECOND // zone_count(layout))
+
+
 def _validate_layout(value):
+    if not zone_count(value):
+        raise cv.Invalid("Configure at least one addressable zone in syncbox.layout")
     if value[CONF_BOTTOM] == 0:
         start = value[CONF_START_CORNER]
         direction = value[CONF_DIRECTION]
@@ -146,30 +162,13 @@ LAYOUT_SCHEMA = cv.All(
     _validate_layout,
 )
 
-VIDEO_SCHEMA = cv.Schema(
+AMBILIGHT_SCHEMA = cv.Schema(
     {
-        cv.Optional(CONF_ENABLED, default=True): cv.boolean,
-        cv.Optional(CONF_SPI_MODE, default=0): cv.int_range(min=0, max=3),
-        cv.Optional(CONF_FRAME_SIZE, default=768): cv.int_range(min=3, max=8192),
-        cv.Optional(CONF_GRID_WIDTH, default=16): cv.int_range(min=1, max=64),
-        cv.Optional(CONF_GRID_HEIGHT, default=16): cv.int_range(min=1, max=64),
-        cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
-        cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
-        cv.Optional(CONF_SMOOTHING, default=0.5): cv.float_range(min=0.0, max=0.99),
+        cv.Exclusive(CONF_SMOOTHING, "smoothing"): cv.float_range(min=0.0, max=0.99),
+        cv.Exclusive(CONF_SMOOTHING_MS, "smoothing"): cv.int_range(min=0, max=500),
         cv.Optional(CONF_SATURATION, default=1.3): cv.float_range(min=0.0, max=3.0),
         cv.Optional(CONF_BRIGHTNESS, default=1.0): cv.percentage,
-        cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
-        cv.Optional(
-            CONF_SIGNAL_TIMEOUT, default="1000ms"
-        ): cv.positive_time_period_milliseconds,
-        cv.Optional(CONF_AUTO_OFF, default=True): cv.boolean,
-        cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
-        # doswietlenie ze srodka obrazu: 0 = wylaczone, 25% = krawedz swieci co najmniej 1/4 swiatla z glebi obrazu
-        cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
-        # przygaszanie przy ciemnym srodku: 0 = wylaczone, 100% = krawedz nie swieci jasniej niz obraz w glebi
-        cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
         cv.Optional(CONF_INTERPOLATION, default=True): cv.boolean,
-        # kalibracja kolorow obrazu (do zmiany w locie przez set_video_levels / set_white_balance / set_video_gamma)
         cv.Optional(CONF_BLACK_LEVEL, default=0): cv.int_range(min=0, max=200),
         cv.Optional(CONF_WHITE_LEVEL, default=255): cv.int_range(min=50, max=255),
         cv.Optional(CONF_WHITE_BALANCE, default={}): cv.Schema(
@@ -183,14 +182,34 @@ VIDEO_SCHEMA = cv.Schema(
     }
 )
 
+# Keep accepting the old video block when no shared block is supplied.
+VIDEO_SCHEMA = cv.Schema(
+    {
+        cv.Optional(CONF_ENABLED, default=True): cv.boolean,
+        cv.Optional(CONF_SPI_MODE, default=0): cv.int_range(min=0, max=3),
+        cv.Optional(CONF_FRAME_SIZE, default=768): cv.int_range(min=3, max=8192),
+        cv.Optional(CONF_GRID_WIDTH, default=16): cv.int_range(min=1, max=64),
+        cv.Optional(CONF_GRID_HEIGHT, default=16): cv.int_range(min=1, max=64),
+        cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
+        cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
+        cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
+        cv.Optional(
+            CONF_SIGNAL_TIMEOUT, default="1000ms"
+        ): cv.positive_time_period_milliseconds,
+        cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
+        # doswietlenie ze srodka obrazu: 0 = wylaczone, 25% = krawedz swieci co najmniej 1/4 swiatla z glebi obrazu
+        cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
+        # przygaszanie przy ciemnym srodku: 0 = wylaczone, 100% = krawedz nie swieci jasniej niz obraz w glebi
+        cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
+    }
+).extend(AMBILIGHT_SCHEMA)
+
+
 def _validate_address(value):
-    value = cv.string_strict(value)
-    if value in ("", "multicast"):
-        return ""
-    parts = value.split(".")
-    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-        raise cv.Invalid("address: give an IPv4 address (e.g. 192.168.1.50) or 'multicast'")
-    return value
+    try:
+        return str(IPv4Address(cv.string_strict(value)))
+    except ValueError as exc:
+        raise cv.Invalid("address: give the receiver's IPv4 address (e.g. 192.168.1.50)") from exc
 
 
 def _validate_wall(value):
@@ -220,20 +239,19 @@ def _validate_satellite(config):
         segs.append((float(i), float(i + 1), leds) if st == 1 else (float(i + 1), float(i), leds))
     total = sum(sg[2] for sg in segs)
     if total > 170:
-        raise cv.Invalid("walls: at most 170 LEDs in total (one universe)")
+        raise cv.Invalid("walls: at most 170 LEDs in total")
     config = dict(config)
     config[CONF_LEDS] = total
     config["_segments"] = segs
     return config
 
 
-# Satelita = inne swiatlo w sieci odbierajace E1.31/sACN (WLED, inny box z ESPHome
-# z efektem e131, kontroler DMX...). Box wysyla do niego kolory taśmy.
+# A satellite receives exactly three raw RGB bytes per configured pixel.
 SATELLITE_SCHEMA = cv.All(cv.Schema(
     {
         cv.Optional(CONF_NAME, default=""): cv.string,
-        cv.Optional(CONF_ADDRESS, default="multicast"): _validate_address,
-        cv.Optional(CONF_UNIVERSE, default=1): cv.int_range(min=1, max=63999),
+        cv.Required(CONF_ADDRESS): _validate_address,
+        cv.Optional(CONF_PORT, default=19446): cv.port,
         cv.Optional(CONF_MODE, default="average"): cv.one_of(
             *SATELLITE_MODES, lower=True
         ),
@@ -254,11 +272,37 @@ SATELLITE_SCHEMA = cv.All(cv.Schema(
     }
 ), _validate_satellite)
 
-def _console_sockets(config):
-    # serwer konsoli zajmuje jedno gniazdo nasluchujace i jedno polaczenie (ESPHome liczy z tego limity lwIP)
-    if CONF_ESP32_CONSOLE in config:
-        socket.consume_sockets(1, "syncbox_console", socket.SocketType.TCP_LISTEN)(config)
-        socket.consume_sockets(1, "syncbox_console")(config)
+SyncBoxOutputSwitch = syncbox_ns.class_("SyncBoxOutputSwitch", switch.Switch, cg.Component)
+OUTPUT_SWITCH_SCHEMA = switch.switch_schema(
+    SyncBoxOutputSwitch, block_inverted=True, default_restore_mode="RESTORE_DEFAULT_ON",
+    entity_category="config",
+).extend(cv.COMPONENT_SCHEMA)
+
+
+def _output_options(config):
+    # Remove unavailable entities before ESPHome resolves IDs and automations.
+    rate = _render_rate(config[CONF_LAYOUT])
+    if rate < MIN_DITHER_HZ:
+        config.pop(CONF_DITHERING_SWITCH, None)
+    if rate < MIN_INTERPOLATION_HZ:
+        config.pop(CONF_INTERPOLATION_SWITCH, None)
+    return config
+
+
+def _network_sockets(config):
+    socket.consume_sockets(1, "syncbox_raw_udp", socket.SocketType.UDP)(config)
+    if config[CONF_SATELLITES]:
+        for sat in config[CONF_SATELLITES]:
+            mode = sat[CONF_MODE]
+            if mode in (CONF_LEFT, CONF_TOP, CONF_RIGHT, CONF_BOTTOM) and config[CONF_LAYOUT][mode] == 0:
+                raise cv.Invalid(f"Satellite mode {mode} needs a strip with sections on that side")
+            if mode == "full":
+                video = config[CONF_VIDEO]
+                if not video[CONF_ENABLED]:
+                    raise cv.Invalid("Satellite mode full needs HDMI capture enabled")
+                if video[CONF_GRID_WIDTH] * video[CONF_GRID_HEIGHT] > 480:
+                    raise cv.Invalid("Satellite mode full must fit in one UDP packet (up to 480 RGB pixels)")
+        socket.consume_sockets(1, "syncbox_satellites", socket.SocketType.UDP)(config)
     return config
 
 
@@ -270,6 +314,10 @@ CONFIG_SCHEMA = cv.All(
                 CONF_REFRESH_INTERVAL, default="1s"
             ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_SATELLITES, default=[]): cv.ensure_list(SATELLITE_SCHEMA),
+            cv.Optional(CONF_SATELLITES_SWITCH, default={"name": "UDP RAW: Satellites", "entity_category": "config"}): (
+                switch.switch_schema(SyncBoxSatellitesSwitch, block_inverted=True, default_restore_mode="RESTORE_DEFAULT_ON")
+                .extend(cv.COMPONENT_SCHEMA)
+            ),
             cv.Optional(CONF_AVERAGE_COLOR): text_sensor.text_sensor_schema(),
             cv.Optional(
                 CONF_ENABLE_PIN, default={CONF_NUMBER: "P24", CONF_INVERTED: True}
@@ -280,39 +328,40 @@ CONFIG_SCHEMA = cv.All(
                 CONF_RESET_TIME, default="300us"
             ): cv.positive_time_period_microseconds,
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
-            cv.Optional(CONF_VIDEO_FPS): sensor.sensor_schema(
-                unit_of_measurement="fps",
-                accuracy_decimals=1,
-                state_class=STATE_CLASS_MEASUREMENT,
+            cv.Optional("udp_port", default=5568): cv.port,
+            cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_AMBILIGHT): AMBILIGHT_SCHEMA,
+            cv.Optional(CONF_DITHERING_SWITCH): OUTPUT_SWITCH_SCHEMA,
+            cv.Optional(CONF_INTERPOLATION_SWITCH): OUTPUT_SWITCH_SCHEMA,
+            cv.Optional("source_transition", default="250ms"): cv.All(
+                cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=5))
             ),
-            cv.Optional(CONF_LED_FPS): sensor.sensor_schema(
+            cv.Optional(CONF_INPUT_FPS): sensor.sensor_schema(
                 unit_of_measurement="fps",
                 accuracy_decimals=1,
-                state_class=STATE_CLASS_MEASUREMENT,
             ),
             cv.Optional(CONF_HDMI_SIGNAL): binary_sensor.binary_sensor_schema(),
-            # Stan wejscia HDMI zglaszany przez ESP32 (firmware v14.4+): format i tryb HDR jako tekst, licznik zanikow.
-            cv.Optional(CONF_HDMI_INPUT): text_sensor.text_sensor_schema(),
-            cv.Optional(CONF_HDMI_DROPOUTS): sensor.sensor_schema(accuracy_decimals=0),
-            # Konsola ESP32 po sieci: serwer TCP, przez ktory dzialaja komendy konsoli i wgrywanie firmware ESP32
-            # (bench/*.py i esp32_upload.py przyjmuja adres tcp://IP:port zamiast portu COM). Haslo = pierwsza linia
-            # wyslana przez klienta; bez hasla kazdy w sieci lokalnej moze sterowac ESP32 i wgrac mu firmware.
-            cv.Optional(CONF_ESP32_CONSOLE): cv.Schema(
-                {
-                    cv.Optional(CONF_PORT, default=2323): cv.port,
-                    cv.Optional(CONF_PASSWORD, default=""): cv.string,
-                }
-            ),
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on(["bk72xx"]),
-    _console_sockets,
+    _output_options,
+    _network_sockets,
 )
 
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
+    cg.add(var.set_udp_port(config["udp_port"]))
+    cg.add(var.set_udp_timeout(config["udp_timeout"]))
+    rate = _render_rate(config[CONF_LAYOUT])
+    cg.add(var.set_output_limits(rate, rate >= MIN_DITHER_HZ, rate >= MIN_INTERPOLATION_HZ))
+    for key in (CONF_INTERPOLATION_SWITCH, CONF_DITHERING_SWITCH):
+        if key in config:
+            control = await switch.new_switch(config[key])
+            await cg.register_component(control, config[key])
+            cg.add(control.set_output(var, key == CONF_DITHERING_SWITCH))
+    cg.add(var.set_source_transition(config["source_transition"]))
 
     pin = await cg.gpio_pin_expression(config[CONF_ENABLE_PIN])
     cg.add(var.set_enable_pin(pin))
@@ -331,12 +380,16 @@ async def to_code(config):
 
     if config[CONF_SATELLITES]:
         cg.add_define("SYNCBOX_SATELLITES")
+        switch_config = config[CONF_SATELLITES_SWITCH]
+        satellites_switch = await switch.new_switch(switch_config)
+        await cg.register_component(satellites_switch, switch_config)
+        cg.add(satellites_switch.set_parent(var))
         for sat in config[CONF_SATELLITES]:
             cg.add(
                 var.add_satellite(
                     sat[CONF_NAME],
                     sat[CONF_ADDRESS],
-                    sat[CONF_UNIVERSE],
+                    sat[CONF_PORT],
                     SATELLITE_MODES[sat[CONF_MODE]],
                     sat[CONF_LEDS],
                     sat[CONF_BRIGHTNESS],
@@ -356,6 +409,7 @@ async def to_code(config):
         cg.add(var.set_average_color_sensor(t))
 
     v = config[CONF_VIDEO]
+    common = config.get(CONF_AMBILIGHT, v)
     cg.add(var.set_video_enabled(v[CONF_ENABLED]))
     cg.add(var.set_spi_mode(v[CONF_SPI_MODE]))
     cg.add(var.set_frame_size(v[CONF_FRAME_SIZE]))
@@ -368,20 +422,22 @@ async def to_code(config):
         inv[chan] = pos
     cg.add(var.set_pixel_order(inv[0], inv[1], inv[2]))
     cg.add(var.set_depth(v[CONF_DEPTH]))
-    cg.add(var.set_smoothing(v[CONF_SMOOTHING]))
-    cg.add(var.set_saturation(v[CONF_SATURATION]))
-    cg.add(var.set_video_brightness(v[CONF_BRIGHTNESS]))
+    if CONF_SMOOTHING_MS in common:
+        cg.add(var.set_smoothing_ms(common[CONF_SMOOTHING_MS]))
+    elif CONF_SMOOTHING in common:
+        cg.add(var.set_smoothing(common[CONF_SMOOTHING]))
+    cg.add(var.set_saturation(common[CONF_SATURATION]))
+    cg.add(var.set_video_brightness(common[CONF_BRIGHTNESS]))
     cg.add(var.set_letterbox_detection(v[CONF_LETTERBOX_DETECTION]))
     cg.add(var.set_signal_timeout(v[CONF_SIGNAL_TIMEOUT]))
-    cg.add(var.set_auto_off(v[CONF_AUTO_OFF]))
     cg.add(var.set_log_frames(v[CONF_LOG_FRAMES]))
     cg.add(var.set_inner_mix(v[CONF_INNER_MIX]))
     cg.add(var.set_inner_dim(v[CONF_INNER_DIM]))
-    cg.add(var.set_interpolation(v[CONF_INTERPOLATION]))
-    cg.add(var.set_video_levels(v[CONF_BLACK_LEVEL], v[CONF_WHITE_LEVEL]))
-    wb = v[CONF_WHITE_BALANCE]
+    cg.add(var.set_interpolation(common[CONF_INTERPOLATION]))
+    cg.add(var.set_video_levels(common[CONF_BLACK_LEVEL], common[CONF_WHITE_LEVEL]))
+    wb = common[CONF_WHITE_BALANCE]
     cg.add(var.set_white_balance(wb[CONF_RED], wb[CONF_GREEN], wb[CONF_BLUE]))
-    cg.add(var.set_video_gamma(v[CONF_GAMMA_CORRECT]))
+    cg.add(var.set_video_gamma(common[CONF_GAMMA_CORRECT]))
 
     if v[CONF_ENABLED]:
         # Sterownik SPI slave z DMA jest w SDK Bekena, ale LibreTiny ma go wylaczonego.
@@ -392,33 +448,19 @@ async def to_code(config):
         )
         cg.add_define("SYNCBOX_VIDEO")
 
-    if CONF_VIDEO_FPS in config:
-        s = await sensor.new_sensor(config[CONF_VIDEO_FPS])
-        cg.add(var.set_video_fps_sensor(s))
-    if CONF_LED_FPS in config:
-        s = await sensor.new_sensor(config[CONF_LED_FPS])
-        cg.add(var.set_led_fps_sensor(s))
-    if CONF_HDMI_INPUT in config:
-        t = await text_sensor.new_text_sensor(config[CONF_HDMI_INPUT])
-        cg.add(var.set_hdmi_input_sensor(t))
-    if CONF_HDMI_DROPOUTS in config:
-        s = await sensor.new_sensor(config[CONF_HDMI_DROPOUTS])
-        cg.add(var.set_hdmi_dropouts_sensor(s))
-    if CONF_ESP32_CONSOLE in config:
-        c = config[CONF_ESP32_CONSOLE]
-        cg.add_define("SYNCBOX_CONSOLE")
-        cg.add(var.set_console(c[CONF_PORT], c[CONF_PASSWORD]))
+    if CONF_INPUT_FPS in config:
+        s = await sensor.new_sensor(config[CONF_INPUT_FPS])
+        cg.add(var.set_input_fps_sensor(s))
     if CONF_HDMI_SIGNAL in config:
         b = await binary_sensor.new_binary_sensor(config[CONF_HDMI_SIGNAL])
         cg.add(var.set_signal_sensor(b))
 
 
-# Efekt swiatla "Synchronizacja HDMI": wlaczony = kolory z obrazu, wylaczony (inny efekt / brak) = zwykle swiatlo.
-# ESPHome pamieta aktywny efekt swiatla we flashu, wiec po zaniku zasilania box wraca do synchronizacji.
+# The effect enables source selection. The light keeps its saved color for standby.
 @register_addressable_effect(
     "syncbox_video",
     SyncBoxVideoEffect,
-    "Synchronizacja HDMI",
+    "Ambilight",
     {
         cv.GenerateID(CONF_SYNCBOX_ID): cv.use_id(SyncBox),
     },
